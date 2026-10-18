@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Non-root user for security
-RUN useradd -m -u 1000 veta && chown -R veta:veta /app
+RUN mkdir -p /app/data && useradd -m -u 1000 veta && chown -R veta:veta /app
 USER veta
 
 EXPOSE 8000

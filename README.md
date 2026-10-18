@@ -14,5 +14,7 @@ PYTHONPATH=. pytest -v tests/
 
 # Docker build and container test
 docker compose build
-docker run --rm veta-engine-veta-engine:latest pytest -v tests/
+docker compose up -d veta-router veta-engine
+docker compose run --rm integration-test
+docker compose down
 ```

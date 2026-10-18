@@ -13,8 +13,10 @@ from veta_engine.protocol import (
     WorkflowCatalog,
     ProtocolState,
 )
-from veta_engine.storage import InMemoryProtocolStore
+from veta_engine.storage import SQLiteProtocolStore
 from veta_engine.executor import MockExecutor
+from veta_engine.router_client import VetaRouterClient
+from veta_engine.auth import VetaSessionService, SessionIdentity
 
 app = FastAPI(
     title="Veta Engine API",
@@ -22,8 +24,15 @@ app = FastAPI(
     description="VetaOS Canonical Engine & Execution Protocol API"
 )
 
-# In-memory persistence / singletons for Slice 2 daemon
-store = InMemoryProtocolStore()
+# Service URLs
+ENGINE_URL = os.getenv("VETA_ENGINE_URL", "http://0.0.0.0:8000")
+ROUTER_URL = os.getenv("VETA_ROUTER_URL", "http://veta-router:8001")
+router_client = VetaRouterClient(router_url=ROUTER_URL)
+session_service = VetaSessionService()
+
+# Persistent SQLite protocol store (uses VETA_ENGINE_DB or memory)
+db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
+store = SQLiteProtocolStore(db_path=db_path)
 executor = MockExecutor()
 engine_protocol = EngineProtocol(store=store, catalog=WorkflowCatalog.default(), executor=executor)
 
@@ -40,35 +49,123 @@ class ApprovalRequest(BaseModel):
     approved_digest: str = Field(..., description="Exact sha256 digest being authorized")
     approver: str = Field("user", description="Authorizing principal")
 
-def verify_session_auth(x_veta_session: Optional[str] = Header(None), x_workspace_id: Optional[str] = Header(None)):
-    """Authenticate session and workspace server-side."""
-    if not x_veta_session:
+def verify_session_auth(
+    x_session_token: Optional[str] = Header(None, alias="X-Session-Token"),
+    x_veta_session: Optional[str] = Header(None, alias="X-Veta-Session"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id")
+):
+    """
+    Authenticate session and enforce server-side workspace access control list.
+    Supports X-Session-Token, Authorization: Bearer <token>, and legacy X-Veta-Session.
+    """
+    token = None
+    if x_session_token:
+        token = x_session_token.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    elif x_veta_session:
+        token = x_veta_session.strip()
+
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required: X-Veta-Session header missing"
+            detail="Authentication required: X-Session-Token, Authorization Bearer, or X-Veta-Session missing"
         )
+
     if not x_workspace_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Workspace authorization required: X-Workspace-Id header missing"
         )
-    return {"session_id": x_veta_session, "workspace_id": x_workspace_id}
+
+    workspace_id = x_workspace_id.strip()
+
+    # Validate against Veta Session Service
+    identity = session_service.verify_token(token)
+    if not identity:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid session token: identity not recognized"
+        )
+
+    if identity.is_expired():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session token expired"
+        )
+
+    if not identity.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Session is deactivated"
+        )
+
+    # Server-side Workspace ACL check
+    if not identity.can_access_workspace(workspace_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: principal '{identity.principal_id}' is not authorized for workspace '{workspace_id}'"
+        )
+
+    return {
+        "session_id": identity.session_id,
+        "principal_id": identity.principal_id,
+        "role": identity.role,
+        "workspace_id": workspace_id,
+        "identity": identity
+    }
 
 @app.get("/health/ready")
 def health_ready():
-    return {"status": "ready", "service": "veta-engine", "version": "1.0.0"}
+    return {
+        "status": "ready",
+        "service": "veta-engine",
+        "version": "1.0.0",
+        "engine_url": ENGINE_URL,
+        "router_url": ROUTER_URL,
+    }
 
 @app.get("/health/live")
 def health_live():
-    return {"status": "live", "service": "veta-engine", "version": "1.0.0"}
+    return {
+        "status": "live",
+        "service": "veta-engine",
+        "version": "1.0.0",
+        "engine_url": ENGINE_URL,
+        "router_url": ROUTER_URL,
+    }
 
-@app.post("/engine/v1/projects/intake", status_code=status.HTTP_201_CREATED)
-def intake_project(req: ProjectIntakeRequest, auth: dict = Depends(verify_session_auth)):
+@app.post("/engine/v1/projects/intake-routed", status_code=status.HTTP_201_CREATED)
+def intake_project_routed(req: ProjectIntakeRequest, auth: dict = Depends(verify_session_auth)):
+    """Intake project after consulting VetaRouter advice endpoint."""
+    router_advice = None
+    try:
+        router_advice = router_client.get_route_advice({
+            "project_id": req.project_id,
+            "project_type": req.project_type,
+            "declared_intent": req.declared_intent,
+            "risk_class": req.risk_class
+        })
+    except Exception as e:
+        # If router denies or cannot advise, reject admission
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Router advice failed: {str(e)}"
+        )
+
+    if router_advice.get("disposition") == "deny":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Router denied admission: {router_advice.get('reason_code', 'policy_denied')}"
+        )
+
+    # Proceed with engine protocol intake
     intake = ProjectIntake(
         project_id=req.project_id,
         title=req.title,
         project_type=req.project_type,
-        principal_ref=auth["session_id"],
+        principal_ref=auth["principal_id"],
         workspace_id=auth["workspace_id"],
         declared_intent=req.declared_intent,
         repositories=req.repositories,
@@ -82,6 +179,49 @@ def intake_project(req: ProjectIntakeRequest, auth: dict = Depends(verify_sessio
             "protocol_id": record.protocol_id,
             "protocol_digest": record.protocol_digest,
             "project_id": record.project_id,
+            "principal_id": auth["principal_id"],
+            "workspace_id": auth["workspace_id"],
+            "state": record.state.value,
+            "workflow_id": record.workflow_id,
+            "workflow_version": record.workflow_version,
+            "router_advice": router_advice,
+            "tasks": [
+                {
+                    "task_key": t.task_key,
+                    "title": t.title,
+                    "accountable_role": t.accountable_role,
+                    "predecessors": t.predecessors,
+                    "requires_approval": t.requires_approval,
+                    "status": t.status.value
+                }
+                for t in record.tasks
+            ]
+        }
+    except ProtocolValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+@app.post("/engine/v1/projects/intake", status_code=status.HTTP_201_CREATED)
+def intake_project(req: ProjectIntakeRequest, auth: dict = Depends(verify_session_auth)):
+    intake = ProjectIntake(
+        project_id=req.project_id,
+        title=req.title,
+        project_type=req.project_type,
+        principal_ref=auth["principal_id"],
+        workspace_id=auth["workspace_id"],
+        declared_intent=req.declared_intent,
+        repositories=req.repositories,
+        acceptance_criteria=req.acceptance_criteria,
+        risk_class=req.risk_class
+    )
+    try:
+        record = engine_protocol.intake_project(intake)
+        return {
+            "status": "intake_accepted",
+            "protocol_id": record.protocol_id,
+            "protocol_digest": record.protocol_digest,
+            "project_id": record.project_id,
+            "principal_id": auth["principal_id"],
+            "workspace_id": auth["workspace_id"],
             "state": record.state.value,
             "workflow_id": record.workflow_id,
             "workflow_version": record.workflow_version,
@@ -111,6 +251,8 @@ def get_protocol(protocol_id: str, auth: dict = Depends(verify_session_auth)):
         "protocol_id": record.protocol_id,
         "protocol_digest": record.protocol_digest,
         "project_id": record.project_id,
+        "workspace_id": record.workspace_id,
+        "principal_ref": record.principal_ref,
         "state": record.state.value,
         "approved_by": record.approved_by,
         "tasks": [
@@ -128,25 +270,107 @@ def get_protocol(protocol_id: str, auth: dict = Depends(verify_session_auth)):
 
 @app.post("/engine/v1/protocols/{protocol_id}/approval")
 def approve_protocol(protocol_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    record = store.get(protocol_id)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Protocol not found")
+    if record.workspace_id != auth["workspace_id"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this workspace")
+
     try:
-        record = engine_protocol.approve_protocol(
+        updated_record = engine_protocol.approve_protocol(
             protocol_id=protocol_id,
             approved_digest=req.approved_digest,
-            approver=req.approver or auth["session_id"]
+            approver=req.approver or auth["principal_id"]
         )
         return {
             "status": "approved",
-            "protocol_id": record.protocol_id,
-            "approval_digest": record.approval_digest,
-            "state": record.state.value
+            "protocol_id": updated_record.protocol_id,
+            "approval_digest": updated_record.approval_digest,
+            "state": updated_record.state.value
         }
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 @app.post("/engine/v1/protocols/{protocol_id}/tasks/{task_key}/execute")
 def execute_task(protocol_id: str, task_key: str, auth: dict = Depends(verify_session_auth)):
+    record = store.get(protocol_id)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Protocol not found")
+    if record.workspace_id != auth["workspace_id"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this workspace")
+
     try:
         receipt = engine_protocol.execute_task(protocol_id=protocol_id, task_key=task_key)
         return {"status": "executed", "receipt": receipt}
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+class DirectTaskSubmissionRequest(BaseModel):
+    task_key: str = Field(..., description="Task identifier")
+    command: Optional[str] = Field(None, description="Direct command to execute")
+    protocol_id: Optional[str] = Field(None, description="Bound protocol ID")
+    protocol_digest: Optional[str] = Field(None, description="Bound protocol digest")
+
+@app.post("/engine/v1/tasks/submit", status_code=status.HTTP_200_OK)
+def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(verify_session_auth)):
+    """
+    Direct task submission endpoint.
+    Strictly enforces requirement: Reject direct task submissions that lack an approved protocol binding.
+    """
+    if not req.protocol_id or not req.protocol_digest:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Direct task submission rejected: missing required protocol binding (protocol_id and protocol_digest required)"
+        )
+
+    record = store.get(req.protocol_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Protocol binding invalid: protocol '{req.protocol_id}' not found"
+        )
+
+    if record.workspace_id != auth["workspace_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: protocol binding belongs to another workspace"
+        )
+
+    # Check that protocol digest matches approved protocol digest
+    if record.protocol_digest != req.protocol_digest:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Protocol binding rejected: supplied protocol_digest does not match protocol record"
+        )
+
+    # Enforce that the protocol is in an approved or executing state
+    if record.state not in (ProtocolState.APPROVED, ProtocolState.EXECUTING, ProtocolState.VERIFIED_COMPLETE):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Protocol binding rejected: protocol '{req.protocol_id}' has not been approved (state: {record.state.value})"
+        )
+
+    # Verify task exists in protocol DAG
+    task = next((t for t in record.tasks if t.task_key == req.task_key), None)
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task '{req.task_key}' is not part of protocol DAG '{req.protocol_id}'"
+        )
+
+    # Execute task through canonical engine protocol
+    try:
+        receipt = engine_protocol.execute_task(protocol_id=req.protocol_id, task_key=req.task_key)
+        return {
+            "status": "submitted_and_executed",
+            "protocol_binding": {
+                "protocol_id": req.protocol_id,
+                "protocol_digest": req.protocol_digest,
+                "state": record.state.value
+            },
+            "task_key": req.task_key,
+            "receipt": receipt
+        }
+    except ProtocolValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+

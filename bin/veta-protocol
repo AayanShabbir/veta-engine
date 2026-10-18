@@ -27,7 +27,7 @@ try:
         ProtocolValidationError,
         ProtocolState,
     )
-    from veta_engine.storage import InMemoryProtocolStore
+    from veta_engine.storage import SQLiteProtocolStore
 except ImportError as exc:
     print(f"Error: Unable to load veta_engine package: {exc}", file=sys.stderr)
     sys.exit(1)
@@ -65,7 +65,8 @@ def main():
         return
 
     if args.command == "run":
-        store = InMemoryProtocolStore()
+        db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
+        store = SQLiteProtocolStore(db_path=db_path)
         catalog = WorkflowCatalog.default()
         engine = EngineProtocol(store=store, catalog=catalog)
         intake = ProjectIntake(

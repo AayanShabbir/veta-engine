@@ -10,6 +10,16 @@ services:
     environment:
       - RUNNING_IN_DOCKER=true
       - ENGINE_PORT=8000
+      - VETA_ENGINE_URL=http://veta-engine:8000
+      - VETA_ROUTER_URL=http://veta-router:8001
+      - VETA_ENGINE_DB=/app/data/veta_engine.db
+    volumes:
+      - engine-data:/app/data
+    networks:
+      - veta-net
+    depends_on:
+      veta-router:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
       interval: 10s
@@ -18,4 +28,63 @@ services:
       start_period: 5s
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     pids_limit: 256
+
+  veta-router:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veta-router
+    restart: unless-stopped
+    command: ["uvicorn", "veta_engine.router_service:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    environment:
+      - RUNNING_IN_DOCKER=true
+      - ROUTER_PORT=8001
+      - VETA_ENGINE_URL=http://veta-engine:8000
+      - VETA_ROUTER_URL=http://veta-router:8001
+    networks:
+      - veta-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+
+  integration-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veta-integration-test
+    command: ["python", "tests/test_compose_bridge_e2e.py"]
+    environment:
+      - VETA_ENGINE_URL=http://veta-engine:8000
+      - VETA_ROUTER_URL=http://veta-router:8001
+    networks:
+      - veta-net
+    depends_on:
+      veta-engine:
+        condition: service_healthy
+      veta-router:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  engine-data:
+
+networks:
+  veta-net:
+    driver: bridge
+    internal: false
