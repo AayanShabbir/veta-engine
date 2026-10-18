@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""
+Veta Engine Protocol CLI Runner (veta-protocol)
+
+Enforces the Engine Protocol before plans and tasks hit any execution runner:
+1. Validates project intake against canonical schemas.
+2. Selects the deterministic workflow (software, infra, research).
+3. Computes immutable SHA-256 protocol digest.
+4. Materializes canonical dependency-linked task DAG.
+5. Locks execution behind explicit human digest approval.
+"""
+
+import sys
+import os
+import argparse
+import json
+from pathlib import Path
+
+# Add veta-engine to sys.path
+sys.path.insert(0, "/Users/aayan/dev/veta-engine")
+
+try:
+    from veta_engine.protocol import (
+        EngineProtocol,
+        WorkflowCatalog,
+        ProjectIntake,
+        ProtocolValidationError,
+        ProtocolState,
+    )
+    from veta_engine.storage import InMemoryProtocolStore
+except ImportError as exc:
+    print(f"Error: Unable to load veta_engine package: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Veta Engine Protocol CLI")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # Command: run
+    run_parser = subparsers.add_parser("run", help="Run protocol intake on a project")
+    run_parser.add_argument("--project-id", required=True, help="Unique project ID or slug")
+    run_parser.add_argument("--title", required=True, help="Project title")
+    run_parser.add_argument("--intent", required=True, help="Project intent description")
+    run_parser.add_argument("--type", default="software", help="Project type (software, infrastructure, research)")
+    run_parser.add_argument("--workspace", default="ws_vetaos", help="Workspace ID")
+    run_parser.add_argument("--principal", default="aayan", help="Principal identity")
+    run_parser.add_argument("--repos", nargs="*", default=[], help="Repository list or paths")
+    run_parser.add_argument("--criteria", nargs="*", default=[], help="Acceptance criteria")
+    run_parser.add_argument("--risk", default="medium", help="Risk class (low, medium, high)")
+    run_parser.add_argument("--json", action="store_true", help="Output JSON result")
+
+    # Command: catalog
+    cat_parser = subparsers.add_parser("catalog", help="List available workflows")
+
+    args = parser.parse_args()
+
+    if args.command == "catalog":
+        cat = WorkflowCatalog.default()
+        for wf_id, wf in cat._workflows.items():
+            print(f"[{wf_id} v{wf.version}] - {wf.scope_description} (Tasks: {len(wf.task_templates)})")
+            for t in wf.task_templates:
+                deps = f" <- [{', '.join(t.predecessors)}]" if t.predecessors else " (root)"
+                print(f"  • {t.task_key}: {t.title} [{t.accountable_role}]{deps}")
+        return
+
+    if args.command == "run":
+        store = InMemoryProtocolStore()
+        catalog = WorkflowCatalog.default()
+        engine = EngineProtocol(store=store, catalog=catalog)
+        intake = ProjectIntake(
+            project_id=args.project_id,
+            title=args.title,
+            project_type=args.type,
+            principal_ref=args.principal,
+            workspace_id=args.workspace,
+            declared_intent=args.intent,
+            repositories=args.repos,
+            risk_class=args.risk,
+            acceptance_criteria=args.criteria,
+        )
+        try:
+            record = engine.intake_project(intake)
+        except ProtocolValidationError as e:
+            print(f"PROTOCOL REJECTED: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        if args.json:
+            print(json.dumps({
+                "protocol_id": record.protocol_id,
+                "project_id": record.project_id,
+                "workflow_id": record.workflow_id,
+                "protocol_digest": record.protocol_digest,
+                "state": record.state.value,
+                "tasks": [
+                    {
+                        "task_key": t.task_key,
+                        "title": t.title,
+                        "role": t.accountable_role,
+                        "predecessors": t.predecessors,
+                        "status": t.status.value,
+                    }
+                    for t in record.tasks
+                ]
+            }, indent=2))
+        else:
+            print("=" * 60)
+            print("VETA ENGINE PROTOCOL RECEIPT")
+            print("=" * 60)
+            print(f"Protocol ID : {record.protocol_id}")
+            print(f"Project ID  : {record.project_id}")
+            print(f"Workflow    : {record.workflow_id}")
+            print(f"Digest      : {record.protocol_digest}")
+            print(f"State       : {record.state.value.upper()} (Execution locked pending approval)")
+            print("-" * 60)
+            print("Canonical Task DAG:")
+            for t in record.tasks:
+                dep_str = f" <- [{', '.join(t.predecessors)}]" if t.predecessors else " (root)"
+                print(f"  [{t.task_key}] {t.title} ({t.accountable_role}){dep_str}")
+            print("=" * 60)
+            print(f"To unlock execution, approve digest: {record.protocol_digest}")
+
+
+if __name__ == "__main__":
+    main()
