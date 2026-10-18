@@ -9,5 +9,10 @@ Canonical protocol coordinator, task graph, and execution runner for VetaOS.
 
 ## Tests
 ```bash
+# Local testing
 PYTHONPATH=. pytest -v tests/
+
+# Docker build and container test
+docker compose build
+docker run --rm veta-engine-veta-engine:latest pytest -v tests/
 ```

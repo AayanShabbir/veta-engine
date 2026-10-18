@@ -1,0 +1,21 @@
+services:
+  veta-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veta-engine
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - RUNNING_IN_DOCKER=true
+      - ENGINE_PORT=8000
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
