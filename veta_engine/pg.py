@@ -7,8 +7,10 @@ import json
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
 from veta_engine.ledger import (
@@ -384,7 +386,15 @@ class PgCommandLedger(_PgBase):
 
     @property
     def db_path(self) -> str:
-        return self.dsn
+        if self.dsn.startswith(("postgresql://", "postgres://")):
+            parts = urlsplit(self.dsn)
+            userinfo, sep, host = parts.netloc.rpartition("@")
+            netloc = f"{userinfo.split(':', 1)[0]}@{host}" if sep else parts.netloc
+            query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if k != "password"])
+            return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        params = conninfo_to_dict(self.dsn)
+        params.pop("password", None)
+        return make_conninfo(**params)
 
     @staticmethod
     def _touch(conn: psycopg.Connection, ts: str):
@@ -630,10 +640,17 @@ class PgCommandLedger(_PgBase):
                     f"sequence_no {sequence_no} already recorded for run '{run_id}'",
                 )
             if state is not None:
-                conn.execute(
-                    "UPDATE engine.engine_runs SET state = %s, updated_at = %s WHERE run_id = %s",
-                    (state, now, run_id),
+                cur = conn.execute(
+                    "UPDATE engine.engine_runs SET state = %s, updated_at = %s "
+                    "WHERE run_id = %s AND lease_epoch = %s",
+                    (state, now, run_id, epoch),
                 )
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    raise LedgerConflict(
+                        "Superseded",
+                        f"event epoch {epoch} is stale; run state was not updated",
+                    )
             self._touch(conn, now)
             conn.commit()
             self.write_count += 1
