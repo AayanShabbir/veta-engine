@@ -43,6 +43,8 @@ def _same_db_file(first: str, second: str) -> bool:
 
 
 logger = logging.getLogger("veta_engine")
+# uvicorn's default logging config prints "uvicorn.error" at INFO with no extra setup.
+uvicorn_logger = logging.getLogger("uvicorn.error")
 
 dsn = os.getenv("VETA_ENGINE_DSN", "").strip()
 if dsn:
@@ -52,12 +54,14 @@ if dsn:
     store = PgProtocolStore(dsn)
     command_ledger = PgCommandLedger(dsn)
     rehydrated = command_ledger.rehydrate()
-    logger.info(
+    rehydrate_args = (
         "REHYDRATE pending=%d unknown=%d terminal=%d",
         rehydrated["pending"],
         rehydrated["unknown"],
         rehydrated["terminal"],
     )
+    logger.info(*rehydrate_args)
+    uvicorn_logger.info(*rehydrate_args)
 else:
     # Persistent SQLite protocol store (uses VETA_ENGINE_DB or memory)
     db_path = os.getenv("VETA_ENGINE_DB", ":memory:")

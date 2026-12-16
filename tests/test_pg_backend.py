@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
 from veta_engine.ledger import LedgerConflict, utc_now
+from veta_engine.executor import MockExecutor
 from veta_engine.pg import PgCommandLedger, PgProtocolStore
 from veta_engine.protocol import (
     ProtocolRecord,
@@ -331,6 +332,14 @@ def test_e2e_recreation_terminal_unchanged_claimed_unknown_executor_not_recalled
 
     command_terminal = f"cmd-term-{uuid.uuid4().hex[:8]}"
     command_inflight = f"cmd-inflight-{uuid.uuid4().hex[:8]}"
+    executor_calls = []
+    real_run_task = MockExecutor.run_task
+
+    def counting_run_task(self, protocol_record, task):
+        executor_calls.append(task.task_key)
+        return real_run_task(self, protocol_record, task)
+
+    monkeypatch.setattr(MockExecutor, "run_task", counting_run_task)
     try:
         with monkeypatch.context() as patch_env:
             patch_env.setenv("VETA_ENGINE_DSN", pg_dsn)
@@ -344,6 +353,7 @@ def test_e2e_recreation_terminal_unchanged_claimed_unknown_executor_not_recalled
             assert submitted.status_code == 200, submitted.text
             receipt = submitted.json()["receipt"]
             assert len(api.engine_protocol.executor.executed_runs) == 1
+            assert len(executor_calls) == 1
             terminal_before = _fetch_run(pg_dsn, command_terminal)
             assert terminal_before["state"] == "succeeded"
 
@@ -359,9 +369,11 @@ def test_e2e_recreation_terminal_unchanged_claimed_unknown_executor_not_recalled
             )
 
             caplog.clear()
+            executor_calls.clear()
             with caplog.at_level(logging.INFO):
                 importlib.reload(api)
             assert len(api.engine_protocol.executor.executed_runs) == 0
+            assert executor_calls == []
             rehydrate_lines = [
                 r.getMessage() for r in caplog.records if r.name == "veta_engine"
             ]
@@ -382,6 +394,7 @@ def test_e2e_recreation_terminal_unchanged_claimed_unknown_executor_not_recalled
             assert replay_terminal.status_code == 200, replay_terminal.text
             assert replay_terminal.json()["receipt"] == receipt
             assert len(api.engine_protocol.executor.executed_runs) == 0
+            assert executor_calls == []
             assert _fetch_run(pg_dsn, command_terminal) == terminal_before
     finally:
         importlib.reload(api)

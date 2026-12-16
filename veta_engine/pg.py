@@ -415,8 +415,9 @@ class PgCommandLedger(_PgBase):
 
         UNIQUE(command_id) with ON CONFLICT DO NOTHING picks one winner; a loser
         blocks on the index until the winner commits, then reads the committed run.
-        shortcut: transaction spans MockExecutor (in-process, no network); split into
-        lease-fenced claim/complete when a real executor with external calls lands.
+        The running claim is committed before execute_fn runs, so a crash after any
+        side effect leaves a durable row that rehydrate() turns into 'unknown'. The
+        outcome commits only while the claimed lease_epoch still holds.
         """
         if not isinstance(command_id, str) or not command_id.strip():
             raise ValueError("command_id must be a non-blank string")
@@ -434,55 +435,67 @@ class PgCommandLedger(_PgBase):
                 (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
             )
             if cur.rowcount == 1:
-                try:
-                    receipt = execute_fn(run_id)
-                except ProtocolValidationError:
-                    # Pre-execution validation rejection must not consume the command_id.
+                self._touch(conn, now)
+                conn.commit()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+                ).fetchone()
+                if row["workspace_id"] != workspace_id:
                     conn.rollback()
-                    raise
-                except Exception as exc:
-                    ended = utc_now()
-                    conn.execute(
-                        "UPDATE engine.engine_runs SET state='failed', ended_at=%s, error_text=%s, updated_at=%s WHERE run_id=%s",
-                        (ended, str(exc), ended, run_id),
+                    raise LedgerConflict(
+                        "CommandIdConflict",
+                        f"command_id '{command_id}' is already bound to another workspace",
                     )
-                    self._touch(conn, ended)
-                    conn.commit()
-                    self.write_count += 1
-                    raise
-                ended = utc_now()
-                state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
-                receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
+                if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
+                    conn.rollback()
+                    raise LedgerConflict(
+                        "CommandIdConflict",
+                        f"command_id '{command_id}' is already bound to a different command",
+                    )
+                receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+                conn.commit()
+                return self._run_row(row), receipt, False
+
+        try:
+            receipt = execute_fn(run_id)
+        except ProtocolValidationError:
+            # Pre-execution validation rejection must not consume the command_id.
+            with self._connect() as conn:
                 conn.execute(
-                    "UPDATE engine.engine_runs SET state=%s, ended_at=%s, receipt_ref=%s, receipt_json=%s, updated_at=%s WHERE run_id=%s",
-                    (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
+                    "DELETE FROM engine.engine_runs WHERE run_id = %s AND lease_epoch = 0 AND state = 'running'",
+                    (run_id,),
+                )
+                conn.commit()
+            raise
+        except Exception as exc:
+            ended = utc_now()
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE engine.engine_runs SET state='failed', ended_at=%s, error_text=%s, updated_at=%s "
+                    "WHERE run_id=%s AND lease_epoch = 0 AND state = 'running'",
+                    (ended, str(exc), ended, run_id),
                 )
                 self._touch(conn, ended)
                 conn.commit()
-                self.write_count += 1
-                row = conn.execute(
-                    "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
-                ).fetchone()
-                return self._run_row(row), receipt, True
-
-            row = conn.execute(
-                "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
-            ).fetchone()
-            if row["workspace_id"] != workspace_id:
-                conn.rollback()
-                raise LedgerConflict(
-                    "CommandIdConflict",
-                    f"command_id '{command_id}' is already bound to another workspace",
-                )
-            if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
-                conn.rollback()
-                raise LedgerConflict(
-                    "CommandIdConflict",
-                    f"command_id '{command_id}' is already bound to a different command",
-                )
-            receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+            self.write_count += 1
+            raise
+        ended = utc_now()
+        state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
+        receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE engine.engine_runs SET state=%s, ended_at=%s, receipt_ref=%s, receipt_json=%s, updated_at=%s "
+                "WHERE run_id=%s AND lease_epoch = 0 AND state = 'running'",
+                (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
+            )
+            self._touch(conn, ended)
             conn.commit()
-            return self._run_row(row), receipt, False
+            self.write_count += 1
+            row = conn.execute(
+                "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+            ).fetchone()
+            return self._run_row(row), receipt, True
 
     def acquire_lease(
         self,
