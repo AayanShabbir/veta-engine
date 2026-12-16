@@ -293,7 +293,18 @@ class EngineProtocol:
             task.status = TaskStatus.RUNNING
             self.store.save(record)
 
-        receipt = self.executor.run_task(record, task)
+        try:
+            receipt = self.executor.run_task(record, task)
+        except Exception:
+            try:
+                with self._claim_lock:
+                    record = self.store.get(protocol_id)
+                    task = next(t for t in record.tasks if t.task_key == task_key)
+                    task.status = TaskStatus.PENDING
+                    self.store.save(record)
+            except Exception:
+                pass
+            raise
         with self._claim_lock:
             record = self.store.get(protocol_id)
             task = next(t for t in record.tasks if t.task_key == task_key)

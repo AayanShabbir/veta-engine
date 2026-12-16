@@ -235,3 +235,51 @@ def test_t9_concurrent_executes_run_executor_once():
     assert executor.calls == 1
     assert codes.count(200) == 1
     assert codes.count(400) == 7
+
+
+def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds():
+    headers = {
+        "X-Session-Token": "sess-aayan-01",
+        "X-Workspace-Id": "ws-vetaos-2026",
+    }
+    info = _intake(headers, "proj-t10")
+    protocol_id = info["protocol_id"]
+    approval = client.post(
+        f"/engine/v1/protocols/{protocol_id}/approval",
+        json={"approved_digest": info["protocol_digest"]},
+        headers=headers,
+    )
+    assert approval.status_code == 200, approval.text
+
+    class RaiseOnceExecutor(MockExecutor):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def run_task(self, protocol_record, task):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("executor crashed")
+            return super().run_task(protocol_record, task)
+
+    executor = RaiseOnceExecutor()
+    original = api.engine_protocol.executor
+    api.engine_protocol.executor = executor
+    try:
+        crash_client = TestClient(app, raise_server_exceptions=False)
+        url = f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute"
+        first = crash_client.post(url, headers=headers)
+        assert first.status_code == 500, first.text
+
+        after = client.get(f"/engine/v1/protocols/{protocol_id}", headers=headers)
+        assert after.status_code == 200
+        task = after.json()["tasks"][0]
+        assert task["task_key"] == "context_repo_inventory"
+        assert task["status"] == "pending"
+
+        second = client.post(url, headers=headers)
+        assert second.status_code == 200, second.text
+    finally:
+        api.engine_protocol.executor = original
+
+    assert executor.calls == 2
