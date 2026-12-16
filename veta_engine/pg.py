@@ -28,6 +28,15 @@ from veta_engine.storage import validate_record
 
 SCHEMA_VERSION = 1
 
+
+class PreExecutionValidationError(ProtocolValidationError):
+    """Validation rejection raised before the executor is entered.
+
+    Only this error releases the command_id claim. Once execute_fn is invoked,
+    any exception (ProtocolValidationError included) keeps the claim.
+    """
+
+
 _SCHEMA_STATEMENTS = [
     "CREATE SCHEMA IF NOT EXISTS engine",
     """
@@ -459,7 +468,7 @@ class PgCommandLedger(_PgBase):
 
         try:
             receipt = execute_fn(run_id)
-        except ProtocolValidationError:
+        except PreExecutionValidationError:
             # Pre-execution validation rejection must not consume the command_id.
             with self._connect() as conn:
                 conn.execute(
@@ -484,18 +493,26 @@ class PgCommandLedger(_PgBase):
         state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
         receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE engine.engine_runs SET state=%s, ended_at=%s, receipt_ref=%s, receipt_json=%s, updated_at=%s "
                 "WHERE run_id=%s AND lease_epoch = 0 AND state = 'running'",
                 (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
             )
-            self._touch(conn, ended)
-            conn.commit()
-            self.write_count += 1
+            if cur.rowcount == 1:
+                self._touch(conn, ended)
+                conn.commit()
+                self.write_count += 1
+                row = conn.execute(
+                    "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+                ).fetchone()
+                return self._run_row(row), receipt, True
+            # Fenced (superseded): the outcome was not persisted; report stored state.
+            conn.rollback()
             row = conn.execute(
                 "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
             ).fetchone()
-            return self._run_row(row), receipt, True
+            stored_receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+            return self._run_row(row), stored_receipt, True
 
     def acquire_lease(
         self,

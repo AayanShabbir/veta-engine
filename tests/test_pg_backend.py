@@ -232,7 +232,9 @@ def test_pg_command_ledger_idempotency_conflict_lease_and_events(pg_dsn):
     assert exc.value.code == "CommandIdConflict" and exc.value.status_code == 409
 
     def reject(_run_id):
-        raise ProtocolValidationError("unmet dependencies")
+        from veta_engine.pg import PreExecutionValidationError
+
+        raise PreExecutionValidationError("unmet dependencies")
 
     with pytest.raises(ProtocolValidationError):
         ledger.run_command("cmd-rejected", WS, reject)
