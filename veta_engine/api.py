@@ -3,7 +3,7 @@ import json
 import uuid
 import time
 from typing import List, Dict, Optional, Any
-from fastapi import FastAPI, HTTPException, Header, Depends, status
+from fastapi import FastAPI, HTTPException, Header, Depends, Query, status
 from pydantic import BaseModel, Field
 
 from veta_engine.protocol import (
@@ -17,6 +17,7 @@ from veta_engine.storage import SQLiteProtocolStore
 from veta_engine.executor import MockExecutor
 from veta_engine.router_client import VetaRouterClient
 from veta_engine.auth import VetaSessionService, SessionIdentity
+from veta_engine.ledger import SQLiteCommandLedger, LedgerConflict, MAX_LIST_LIMIT
 
 app = FastAPI(
     title="Veta Engine API",
@@ -35,6 +36,7 @@ db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
 store = SQLiteProtocolStore(db_path=db_path)
 executor = MockExecutor()
 engine_protocol = EngineProtocol(store=store, catalog=WorkflowCatalog.default(), executor=executor)
+command_ledger = SQLiteCommandLedger(db_path=os.getenv("VETA_ENGINE_LEDGER_DB", ":memory:"))
 
 class ProjectIntakeRequest(BaseModel):
     project_id: str = Field(..., description="Unique client project identifier")
@@ -305,11 +307,26 @@ def execute_task(protocol_id: str, task_key: str, auth: dict = Depends(verify_se
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
+@app.get("/api/ledger/runs")
+def list_ledger_runs(
+    limit: int = Query(50, ge=1, le=MAX_LIST_LIMIT),
+    auth: dict = Depends(verify_session_auth),
+):
+    runs, fetched_at = command_ledger.list_runs(workspace_id=auth["workspace_id"], limit=limit)
+    return {
+        "state": "live",
+        "source": "engine_ledger",
+        "fetched_at": fetched_at,
+        "runs": runs,
+    }
+
+
 class DirectTaskSubmissionRequest(BaseModel):
     task_key: str = Field(..., description="Task identifier")
     command: Optional[str] = Field(None, description="Direct command to execute")
     protocol_id: Optional[str] = Field(None, description="Bound protocol ID")
     protocol_digest: Optional[str] = Field(None, description="Bound protocol digest")
+    command_id: Optional[str] = Field(None, description="Idempotency key; identical commands map to one ledger run")
 
 @app.post("/engine/v1/tasks/submit", status_code=status.HTTP_200_OK)
 def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(verify_session_auth)):
@@ -358,9 +375,34 @@ def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(ve
             detail=f"Task '{req.task_key}' is not part of protocol DAG '{req.protocol_id}'"
         )
 
-    # Execute task through canonical engine protocol
+    # Execute task through canonical engine protocol (or idempotent command ledger when command_id given)
+    if req.command_id is not None and not req.command_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="command_id must be a non-blank string when provided"
+        )
+
     try:
-        receipt = engine_protocol.execute_task(protocol_id=req.protocol_id, task_key=req.task_key)
+        if req.command_id is not None:
+            try:
+                run, receipt, _created = command_ledger.run_command(
+                    command_id=req.command_id,
+                    workspace_id=auth["workspace_id"],
+                    protocol_id=req.protocol_id,
+                    task_key=req.task_key,
+                    execute_fn=lambda _run_id: engine_protocol.execute_task(
+                        protocol_id=req.protocol_id, task_key=req.task_key
+                    ),
+                )
+            except LedgerConflict as e:
+                raise HTTPException(status_code=e.status_code, detail=str(e))
+            if receipt is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Command '{req.command_id}' already recorded with state '{run['state']}' and no receipt"
+                )
+        else:
+            receipt = engine_protocol.execute_task(protocol_id=req.protocol_id, task_key=req.task_key)
         return {
             "status": "submitted_and_executed",
             "protocol_binding": {
