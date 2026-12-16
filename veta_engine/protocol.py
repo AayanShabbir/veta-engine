@@ -273,6 +273,8 @@ class EngineProtocol:
         task = next((t for t in record.tasks if t.task_key == task_key), None)
         if not task:
             raise ProtocolValidationError(f"Task '{task_key}' not found in protocol DAG")
+        if task.status not in (TaskStatus.PENDING, TaskStatus.READY):
+            raise ProtocolValidationError(f"Task '{task_key}' cannot execute in status '{task.status.value}'")
 
         # Check dependencies
         for pred_key in task.predecessors:

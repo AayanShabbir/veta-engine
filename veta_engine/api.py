@@ -49,7 +49,6 @@ class ProjectIntakeRequest(BaseModel):
 
 class ApprovalRequest(BaseModel):
     approved_digest: str = Field(..., description="Exact sha256 digest being authorized")
-    approver: str = Field("user", description="Authorizing principal")
 
 def verify_session_auth(
     x_session_token: Optional[str] = Header(None, alias="X-Session-Token"),
@@ -272,6 +271,11 @@ def get_protocol(protocol_id: str, auth: dict = Depends(verify_session_auth)):
 
 @app.post("/engine/v1/protocols/{protocol_id}/approval")
 def approve_protocol(protocol_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    if auth["role"] not in ("lead_engineer", "architect"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approval requires role lead_engineer or architect"
+        )
     record = store.get(protocol_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Protocol not found")
@@ -282,7 +286,7 @@ def approve_protocol(protocol_id: str, req: ApprovalRequest, auth: dict = Depend
         updated_record = engine_protocol.approve_protocol(
             protocol_id=protocol_id,
             approved_digest=req.approved_digest,
-            approver=req.approver or auth["principal_id"]
+            approver=auth["principal_id"]
         )
         return {
             "status": "approved",
