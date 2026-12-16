@@ -1,5 +1,6 @@
 import hashlib
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field, asdict
 from enum import Enum
@@ -195,6 +196,8 @@ class EngineProtocol:
         self.store = store
         self.catalog = catalog or WorkflowCatalog.default()
         self.executor = executor
+        # shortcut: single-process lock, move to a DB-level compare-and-set when Engine runs multi-process or multi-worker
+        self._claim_lock = threading.Lock()
 
     def intake_project(self, intake: ProjectIntake) -> ProtocolRecord:
         if not intake.principal_ref or not intake.workspace_id:
@@ -264,31 +267,50 @@ class EngineProtocol:
         return record
 
     def execute_task(self, protocol_id: str, task_key: str) -> Dict[str, Any]:
-        record = self.store.get(protocol_id)
-        if not record:
-            raise ProtocolValidationError(f"Protocol '{protocol_id}' not found")
-        if record.state != ProtocolState.APPROVED:
-            raise ProtocolValidationError(f"Protocol is awaiting human approval (state={record.state})")
+        with self._claim_lock:
+            record = self.store.get(protocol_id)
+            if not record:
+                raise ProtocolValidationError(f"Protocol '{protocol_id}' not found")
+            if record.state != ProtocolState.APPROVED:
+                raise ProtocolValidationError(f"Protocol is awaiting human approval (state={record.state})")
 
-        task = next((t for t in record.tasks if t.task_key == task_key), None)
-        if not task:
-            raise ProtocolValidationError(f"Task '{task_key}' not found in protocol DAG")
+            task = next((t for t in record.tasks if t.task_key == task_key), None)
+            if not task:
+                raise ProtocolValidationError(f"Task '{task_key}' not found in protocol DAG")
+            if task.status not in (TaskStatus.PENDING, TaskStatus.READY):
+                raise ProtocolValidationError(f"Task '{task_key}' cannot execute in status '{task.status.value}'")
 
-        # Check dependencies
-        for pred_key in task.predecessors:
-            pred_task = next((t for t in record.tasks if t.task_key == pred_key), None)
-            if not pred_task or pred_task.status != TaskStatus.SUCCEEDED:
-                raise ProtocolValidationError(f"Unmet dependencies for task '{task_key}': predecessor '{pred_key}' is not succeeded")
+            # Check dependencies
+            for pred_key in task.predecessors:
+                pred_task = next((t for t in record.tasks if t.task_key == pred_key), None)
+                if not pred_task or pred_task.status != TaskStatus.SUCCEEDED:
+                    raise ProtocolValidationError(f"Unmet dependencies for task '{task_key}': predecessor '{pred_key}' is not succeeded")
 
-        # Run through executor
-        if not self.executor:
-            raise ProtocolValidationError("No executor configured on Engine")
+            # Run through executor
+            if not self.executor:
+                raise ProtocolValidationError("No executor configured on Engine")
 
-        task.status = TaskStatus.RUNNING
-        receipt = self.executor.run_task(record, task)
-        task.status = TaskStatus.SUCCEEDED if receipt.get("status") == "succeeded" else TaskStatus.FAILED
-        task.result = receipt
-        self.store.save(record)
+            task.status = TaskStatus.RUNNING
+            self.store.save(record)
+
+        try:
+            receipt = self.executor.run_task(record, task)
+        except Exception:
+            try:
+                with self._claim_lock:
+                    record = self.store.get(protocol_id)
+                    task = next(t for t in record.tasks if t.task_key == task_key)
+                    task.status = TaskStatus.PENDING
+                    self.store.save(record)
+            except Exception:
+                pass
+            raise
+        with self._claim_lock:
+            record = self.store.get(protocol_id)
+            task = next(t for t in record.tasks if t.task_key == task_key)
+            task.status = TaskStatus.SUCCEEDED if receipt.get("status") == "succeeded" else TaskStatus.FAILED
+            task.result = receipt
+            self.store.save(record)
         return receipt
 
     def _compute_digest(self, intake: ProjectIntake) -> str:

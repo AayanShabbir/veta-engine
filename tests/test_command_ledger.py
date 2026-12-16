@@ -137,9 +137,9 @@ def test_concurrency_repeat_20_rounds_zero_duplicates(file_ledger):
     import veta_engine.api as api
 
     client = TestClient(api.app)
-    info = _approve_protocol(client, f"proj-repeat-{uuid.uuid4().hex[:8]}")
     duplicates = []
     for _ in range(20):
+        info = _approve_protocol(client, f"proj-repeat-{uuid.uuid4().hex[:8]}")
         command_id = f"cmd-repeat-{uuid.uuid4().hex[:10]}"
         responses = _concurrent_identical_submits(info["protocol_id"], info["protocol_digest"], command_id)
         assert all(r is not None and r.status_code == 200 for r in responses), [

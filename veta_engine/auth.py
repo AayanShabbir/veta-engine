@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from typing import Dict, Any, Optional, Set
@@ -26,9 +27,23 @@ class VetaSessionService:
     Validates session tokens, resolves principals, and enforces workspace ACLs.
     """
     def __init__(self):
-        # In-memory session directory seeded with canonical identities and test fixtures
         self._sessions: Dict[str, SessionIdentity] = {}
-        self._seed_default_sessions()
+        if os.getenv("VETA_ENGINE_DEMO_SESSIONS") == "1":
+            self._seed_default_sessions()
+        self._seed_env_sessions()
+
+    def _seed_env_sessions(self):
+        raw = os.getenv("VETA_ENGINE_SESSIONS")
+        if not raw:
+            return
+        for session in json.loads(raw):
+            self.register_session(
+                token=session["token"],
+                principal_id=session["principal_id"],
+                role=session["role"],
+                allowed_workspaces=set(session["allowed_workspaces"]),
+                expires_at=session["expires_at"],
+            )
 
     def _seed_default_sessions(self):
         # Principal canonical identity: Aayan (lead engineer / root)
@@ -48,7 +63,7 @@ class VetaSessionService:
             token="sess-aayan-lead",
             principal_id="aayan",
             role="lead_engineer",
-            allowed_workspaces={"*"},
+            allowed_workspaces={"ws-vetaos-2026", "ws-bridge-veta", "ws-vetaos-canonical", "default"},
             expires_at=far_future
         )
         self.register_session(
