@@ -33,10 +33,33 @@ session_service = VetaSessionService()
 
 # Persistent SQLite protocol store (uses VETA_ENGINE_DB or memory)
 db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
+ledger_db_path = os.getenv("VETA_ENGINE_LEDGER_DB", ":memory:")
+
+
+def _same_db_file(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
+            os.path.realpath(second)
+        )
+
+
 store = SQLiteProtocolStore(db_path=db_path)
+# Compare after the store opens the main DB so inode identity (symlinks, hardlinks,
+# case variants) is visible; the ledger path is not opened yet.
+if (
+    db_path != ":memory:"
+    and ledger_db_path != ":memory:"
+    and _same_db_file(db_path, ledger_db_path)
+):
+    raise RuntimeError(
+        "Invalid configuration: VETA_ENGINE_DB and VETA_ENGINE_LEDGER_DB resolve to the same file "
+        f"({os.path.realpath(db_path)!r}); use distinct file paths or leave both at ':memory:'"
+    )
 executor = MockExecutor()
 engine_protocol = EngineProtocol(store=store, catalog=WorkflowCatalog.default(), executor=executor)
-command_ledger = SQLiteCommandLedger(db_path=os.getenv("VETA_ENGINE_LEDGER_DB", ":memory:"))
+command_ledger = SQLiteCommandLedger(db_path=ledger_db_path)
 
 class ProjectIntakeRequest(BaseModel):
     project_id: str = Field(..., description="Unique client project identifier")

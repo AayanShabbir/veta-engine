@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.request import pathname2url
 
+from veta_engine.protocol import ProtocolValidationError
+
 
 RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled")
 MAX_LIST_LIMIT = 200
@@ -200,6 +202,10 @@ class SQLiteCommandLedger:
             if cur.rowcount == 1:
                 try:
                     receipt = execute_fn(run_id)
+                except ProtocolValidationError:
+                    # Pre-execution validation rejection must not consume the command_id.
+                    conn.execute("ROLLBACK;")
+                    raise
                 except Exception as exc:
                     ended = utc_now()
                     conn.execute(
