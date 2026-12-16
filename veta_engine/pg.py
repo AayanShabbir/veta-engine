@@ -1,0 +1,652 @@
+"""Postgres backend (schema engine) selected by VETA_ENGINE_DSN.
+
+Mirrors SQLiteProtocolStore and SQLiteCommandLedger method contracts. Bootstrap is
+idempotent CREATE ... IF NOT EXISTS with engine.schema_version = 1; no ALTERs.
+"""
+import json
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import psycopg
+from psycopg.rows import dict_row
+
+from veta_engine.ledger import (
+    MAX_LIST_LIMIT,
+    RUN_STATES,
+    LedgerConflict,
+    utc_now,
+)
+from veta_engine.protocol import (
+    ProtocolRecord,
+    ProtocolTask,
+    ProtocolState,
+    TaskStatus,
+    ProtocolValidationError,
+)
+from veta_engine.storage import validate_record
+
+
+SCHEMA_VERSION = 1
+
+_SCHEMA_STATEMENTS = [
+    "CREATE SCHEMA IF NOT EXISTS engine",
+    """
+    CREATE TABLE IF NOT EXISTS engine.schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.protocols (
+        protocol_id TEXT PRIMARY KEY,
+        protocol_version TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        workflow_version TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        principal_ref TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        declared_intent TEXT NOT NULL,
+        repositories_json TEXT NOT NULL,
+        acceptance_criteria_json TEXT NOT NULL,
+        risk_class TEXT NOT NULL,
+        protocol_digest TEXT NOT NULL,
+        state TEXT NOT NULL,
+        approved_by TEXT,
+        approval_digest TEXT,
+        created_at DOUBLE PRECISION DEFAULT EXTRACT(EPOCH FROM now()),
+        updated_at DOUBLE PRECISION DEFAULT EXTRACT(EPOCH FROM now())
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.idempotency_keys (
+        project_id TEXT PRIMARY KEY,
+        protocol_id TEXT NOT NULL,
+        protocol_digest TEXT NOT NULL,
+        created_at DOUBLE PRECISION DEFAULT EXTRACT(EPOCH FROM now()),
+        FOREIGN KEY (protocol_id) REFERENCES engine.protocols(protocol_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.tasks (
+        protocol_id TEXT NOT NULL,
+        task_key TEXT NOT NULL,
+        task_order INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        accountable_role TEXT NOT NULL,
+        steps_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        requires_approval INTEGER NOT NULL DEFAULT 0,
+        result_json TEXT,
+        PRIMARY KEY (protocol_id, task_key),
+        FOREIGN KEY (protocol_id) REFERENCES engine.protocols(protocol_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.task_predecessors (
+        protocol_id TEXT NOT NULL,
+        task_key TEXT NOT NULL,
+        predecessor_key TEXT NOT NULL,
+        PRIMARY KEY (protocol_id, task_key, predecessor_key),
+        FOREIGN KEY (protocol_id, task_key) REFERENCES engine.tasks(protocol_id, task_key) ON DELETE CASCADE,
+        FOREIGN KEY (protocol_id, predecessor_key) REFERENCES engine.tasks(protocol_id, task_key) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.engine_runs (
+        run_id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        workspace_id TEXT NOT NULL,
+        protocol_id TEXT,
+        task_key TEXT,
+        state TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed','cancelled','unknown')),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        receipt_ref TEXT,
+        receipt_json TEXT,
+        error_text TEXT,
+        lease_epoch INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT,
+        lease_expires_at TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.audit_events (
+        run_id TEXT NOT NULL,
+        sequence_no INTEGER NOT NULL,
+        epoch INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        state TEXT,
+        recorded_at TEXT NOT NULL,
+        payload_json TEXT,
+        PRIMARY KEY (run_id, sequence_no),
+        FOREIGN KEY (run_id) REFERENCES engine.engine_runs(run_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.ledger_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_protocols_project_id ON engine.protocols(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_protocol_order ON engine.tasks(protocol_id, task_order)",
+    "CREATE INDEX IF NOT EXISTS idx_engine_runs_workspace_started ON engine.engine_runs(workspace_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_events_run_seq ON engine.audit_events(run_id, sequence_no)",
+    """
+    INSERT INTO engine.schema_meta (key, value) VALUES ('schema_version', '1')
+    ON CONFLICT (key) DO NOTHING
+    """,
+    """
+    INSERT INTO engine.ledger_meta (key, value) VALUES ('schema_version', '1')
+    ON CONFLICT (key) DO NOTHING
+    """,
+    """
+    INSERT INTO engine.ledger_meta (key, value) VALUES ('updated_at', %s)
+    ON CONFLICT (key) DO NOTHING
+    """,
+]
+
+
+class _PgBase:
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self._init_db()
+
+    def _connect(self) -> psycopg.Connection:
+        return psycopg.connect(
+            self.dsn, row_factory=dict_row, connect_timeout=10, application_name="veta-engine"
+        )
+
+    def _init_db(self):
+        with self._connect() as conn:
+            for statement in _SCHEMA_STATEMENTS:
+                if "%s" in statement:
+                    conn.execute(statement, (utc_now(),))
+                else:
+                    conn.execute(statement)
+
+
+class PgProtocolStore(_PgBase):
+    """Protocol store in schema engine of the DSN database."""
+
+    SCHEMA_VERSION = SCHEMA_VERSION
+
+    def _validate_record(self, record: ProtocolRecord):
+        validate_record(record)
+
+    def save(self, record: ProtocolRecord):
+        self._validate_record(record)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT protocol_id FROM engine.idempotency_keys WHERE project_id = %s",
+                (record.project_id,),
+            ).fetchone()
+            if row and row["protocol_id"] != record.protocol_id:
+                raise ProtocolValidationError(
+                    f"Idempotency conflict: project_id '{record.project_id}' already assigned to protocol '{row['protocol_id']}'"
+                )
+
+            conn.execute(
+                """
+                INSERT INTO engine.protocols (
+                    protocol_id, protocol_version, workflow_id, workflow_version,
+                    project_id, title, principal_ref, workspace_id, declared_intent,
+                    repositories_json, acceptance_criteria_json, risk_class,
+                    protocol_digest, state, approved_by, approval_digest
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(protocol_id) DO UPDATE SET
+                    protocol_version = excluded.protocol_version,
+                    workflow_id = excluded.workflow_id,
+                    workflow_version = excluded.workflow_version,
+                    project_id = excluded.project_id,
+                    title = excluded.title,
+                    principal_ref = excluded.principal_ref,
+                    workspace_id = excluded.workspace_id,
+                    declared_intent = excluded.declared_intent,
+                    repositories_json = excluded.repositories_json,
+                    acceptance_criteria_json = excluded.acceptance_criteria_json,
+                    risk_class = excluded.risk_class,
+                    protocol_digest = excluded.protocol_digest,
+                    state = excluded.state,
+                    approved_by = excluded.approved_by,
+                    approval_digest = excluded.approval_digest,
+                    updated_at = EXTRACT(EPOCH FROM now())
+                """,
+                (
+                    record.protocol_id,
+                    record.protocol_version,
+                    record.workflow_id,
+                    record.workflow_version,
+                    record.project_id,
+                    record.title,
+                    record.principal_ref,
+                    record.workspace_id,
+                    record.declared_intent,
+                    json.dumps(record.repositories),
+                    json.dumps(record.acceptance_criteria),
+                    record.risk_class,
+                    record.protocol_digest,
+                    record.state.value,
+                    record.approved_by,
+                    record.approval_digest,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO engine.idempotency_keys (project_id, protocol_id, protocol_digest)
+                VALUES (%s, %s, %s)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    protocol_id = excluded.protocol_id,
+                    protocol_digest = excluded.protocol_digest
+                """,
+                (record.project_id, record.protocol_id, record.protocol_digest),
+            )
+
+            conn.execute(
+                "DELETE FROM engine.task_predecessors WHERE protocol_id = %s",
+                (record.protocol_id,),
+            )
+            incoming_keys = [t.task_key for t in record.tasks]
+            if incoming_keys:
+                conn.execute(
+                    "DELETE FROM engine.tasks WHERE protocol_id = %s AND task_key <> ALL(%s)",
+                    (record.protocol_id, incoming_keys),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM engine.tasks WHERE protocol_id = %s", (record.protocol_id,)
+                )
+
+            for order, t in enumerate(record.tasks):
+                conn.execute(
+                    """
+                    INSERT INTO engine.tasks (
+                        protocol_id, task_key, task_order, title, accountable_role,
+                        steps_json, status, requires_approval, result_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT(protocol_id, task_key) DO UPDATE SET
+                        task_order = excluded.task_order,
+                        title = excluded.title,
+                        accountable_role = excluded.accountable_role,
+                        steps_json = excluded.steps_json,
+                        status = excluded.status,
+                        requires_approval = excluded.requires_approval,
+                        result_json = excluded.result_json
+                    """,
+                    (
+                        record.protocol_id,
+                        t.task_key,
+                        order,
+                        t.title,
+                        t.accountable_role,
+                        json.dumps(t.steps),
+                        t.status.value,
+                        1 if t.requires_approval else 0,
+                        json.dumps(t.result) if t.result is not None else None,
+                    ),
+                )
+
+            for t in record.tasks:
+                for pred in t.predecessors:
+                    conn.execute(
+                        """
+                        INSERT INTO engine.task_predecessors (protocol_id, task_key, predecessor_key)
+                        VALUES (%s, %s, %s)
+                        """,
+                        (record.protocol_id, t.task_key, pred),
+                    )
+
+    def get(self, protocol_id: str) -> Optional[ProtocolRecord]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM engine.protocols WHERE protocol_id = %s", (protocol_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return self._hydrate_record(conn, row)
+
+    def get_by_project_id(self, project_id: str) -> Optional[ProtocolRecord]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT protocol_id FROM engine.idempotency_keys WHERE project_id = %s",
+                (project_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return self.get(row["protocol_id"])
+
+    def _hydrate_record(self, conn: psycopg.Connection, row: Dict[str, Any]) -> ProtocolRecord:
+        protocol_id = row["protocol_id"]
+        task_rows = conn.execute(
+            "SELECT * FROM engine.tasks WHERE protocol_id = %s ORDER BY task_order ASC",
+            (protocol_id,),
+        ).fetchall()
+        pred_rows = conn.execute(
+            "SELECT task_key, predecessor_key FROM engine.task_predecessors WHERE protocol_id = %s",
+            (protocol_id,),
+        ).fetchall()
+
+        preds_by_task: Dict[str, List[str]] = {}
+        for pr in pred_rows:
+            preds_by_task.setdefault(pr["task_key"], []).append(pr["predecessor_key"])
+
+        tasks = []
+        for tr in task_rows:
+            t_key = tr["task_key"]
+            tasks.append(
+                ProtocolTask(
+                    task_key=t_key,
+                    title=tr["title"],
+                    accountable_role=tr["accountable_role"],
+                    steps=json.loads(tr["steps_json"]),
+                    predecessors=preds_by_task.get(t_key, []),
+                    status=TaskStatus(tr["status"]),
+                    requires_approval=bool(tr["requires_approval"]),
+                    result=json.loads(tr["result_json"]) if tr["result_json"] else None,
+                )
+            )
+
+        return ProtocolRecord(
+            protocol_id=row["protocol_id"],
+            protocol_version=row["protocol_version"],
+            workflow_id=row["workflow_id"],
+            workflow_version=row["workflow_version"],
+            project_id=row["project_id"],
+            title=row["title"],
+            principal_ref=row["principal_ref"],
+            workspace_id=row["workspace_id"],
+            declared_intent=row["declared_intent"],
+            repositories=json.loads(row["repositories_json"]),
+            acceptance_criteria=json.loads(row["acceptance_criteria_json"]),
+            risk_class=row["risk_class"],
+            protocol_digest=row["protocol_digest"],
+            state=ProtocolState(row["state"]),
+            tasks=tasks,
+            approved_by=row["approved_by"],
+            approval_digest=row["approval_digest"],
+        )
+
+
+class PgCommandLedger(_PgBase):
+    """Command ledger in schema engine of the DSN database."""
+
+    SCHEMA_VERSION = SCHEMA_VERSION
+
+    def __init__(self, dsn: str):
+        self.write_count = 0
+        super().__init__(dsn)
+
+    @staticmethod
+    def _touch(conn: psycopg.Connection, ts: str):
+        conn.execute(
+            "INSERT INTO engine.ledger_meta (key, value) VALUES ('updated_at', %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (ts,),
+        )
+
+    @staticmethod
+    def _run_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "run_id": row["run_id"],
+            "command_id": row["command_id"],
+            "workspace_id": row["workspace_id"],
+            "protocol_id": row["protocol_id"],
+            "task_key": row["task_key"],
+            "state": row["state"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "receipt_ref": row["receipt_ref"],
+            "error_text": row["error_text"],
+            "lease_epoch": row["lease_epoch"],
+        }
+
+    def run_command(
+        self,
+        command_id: str,
+        workspace_id: str,
+        execute_fn: Callable[[str], Dict[str, Any]],
+        protocol_id: Optional[str] = None,
+        task_key: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
+        """Idempotently record and execute one command.
+
+        UNIQUE(command_id) with ON CONFLICT DO NOTHING picks one winner; a loser
+        blocks on the index until the winner commits, then reads the committed run.
+        shortcut: transaction spans MockExecutor (in-process, no network); split into
+        lease-fenced claim/complete when a real executor with external calls lands.
+        """
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ValueError("command_id must be a non-blank string")
+        with self._connect() as conn:
+            now = utc_now()
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            cur = conn.execute(
+                """
+                INSERT INTO engine.engine_runs (
+                    run_id, command_id, workspace_id, protocol_id, task_key,
+                    state, started_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, 'running', %s, %s)
+                ON CONFLICT (command_id) DO NOTHING
+                """,
+                (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
+            )
+            if cur.rowcount == 1:
+                try:
+                    receipt = execute_fn(run_id)
+                except ProtocolValidationError:
+                    # Pre-execution validation rejection must not consume the command_id.
+                    conn.rollback()
+                    raise
+                except Exception as exc:
+                    ended = utc_now()
+                    conn.execute(
+                        "UPDATE engine.engine_runs SET state='failed', ended_at=%s, error_text=%s, updated_at=%s WHERE run_id=%s",
+                        (ended, str(exc), ended, run_id),
+                    )
+                    self._touch(conn, ended)
+                    conn.commit()
+                    self.write_count += 1
+                    raise
+                ended = utc_now()
+                state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
+                receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
+                conn.execute(
+                    "UPDATE engine.engine_runs SET state=%s, ended_at=%s, receipt_ref=%s, receipt_json=%s, updated_at=%s WHERE run_id=%s",
+                    (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
+                )
+                self._touch(conn, ended)
+                conn.commit()
+                self.write_count += 1
+                row = conn.execute(
+                    "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+                ).fetchone()
+                return self._run_row(row), receipt, True
+
+            row = conn.execute(
+                "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+            ).fetchone()
+            if row["workspace_id"] != workspace_id:
+                conn.rollback()
+                raise LedgerConflict(
+                    "CommandIdConflict",
+                    f"command_id '{command_id}' is already bound to another workspace",
+                )
+            if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
+                conn.rollback()
+                raise LedgerConflict(
+                    "CommandIdConflict",
+                    f"command_id '{command_id}' is already bound to a different command",
+                )
+            receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+            conn.commit()
+            return self._run_row(row), receipt, False
+
+    def acquire_lease(
+        self,
+        run_id: str,
+        owner: str,
+        expected_epoch: int,
+        lease_expires_at: Optional[str] = None,
+    ) -> int:
+        """Fence a lease on the run; a stale expected_epoch raises 409 Superseded."""
+        with self._connect() as conn:
+            now = utc_now()
+            cur = conn.execute(
+                """
+                UPDATE engine.engine_runs
+                   SET lease_epoch = lease_epoch + 1, lease_owner = %s, lease_expires_at = %s, updated_at = %s
+                 WHERE run_id = %s AND lease_epoch = %s
+                """,
+                (owner, lease_expires_at or now, now, run_id, expected_epoch),
+            )
+            if cur.rowcount == 0:
+                row = conn.execute(
+                    "SELECT lease_epoch FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+                ).fetchone()
+                conn.rollback()
+                if row is None:
+                    raise LedgerConflict("RunNotFound", f"run '{run_id}' not found", status_code=404)
+                raise LedgerConflict(
+                    "Superseded",
+                    f"lease epoch {expected_epoch} is stale; current epoch is {row['lease_epoch']}",
+                )
+            self._touch(conn, now)
+            conn.commit()
+            self.write_count += 1
+            return expected_epoch + 1
+
+    def append_event(
+        self,
+        run_id: str,
+        sequence_no: int,
+        epoch: int,
+        event_type: str,
+        state: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Append a per-run monotonically sequenced event under the current lease epoch."""
+        if not isinstance(sequence_no, int) or sequence_no < 1:
+            raise ValueError("sequence_no must be a positive integer")
+        if state is not None and state not in RUN_STATES:
+            raise ValueError(f"invalid run state: {state}")
+        with self._connect() as conn:
+            now = utc_now()
+            row = conn.execute(
+                "SELECT lease_epoch FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise LedgerConflict("RunNotFound", f"run '{run_id}' not found", status_code=404)
+            if epoch != row["lease_epoch"]:
+                conn.rollback()
+                raise LedgerConflict(
+                    "Superseded",
+                    f"event epoch {epoch} is stale; current epoch is {row['lease_epoch']}",
+                )
+            last = conn.execute(
+                "SELECT COALESCE(MAX(sequence_no), 0) AS last_seq FROM engine.audit_events WHERE run_id = %s",
+                (run_id,),
+            ).fetchone()["last_seq"]
+            if sequence_no <= last:
+                conn.rollback()
+                raise LedgerConflict(
+                    "StaleSequence",
+                    f"sequence_no {sequence_no} is not greater than last sequence {last}",
+                )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO engine.audit_events (
+                        run_id, sequence_no, epoch, event_type, state, recorded_at, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        run_id,
+                        sequence_no,
+                        epoch,
+                        event_type,
+                        state,
+                        now,
+                        json.dumps(payload, sort_keys=True) if payload is not None else None,
+                    ),
+                )
+            except psycopg.errors.UniqueViolation:
+                conn.rollback()
+                raise LedgerConflict(
+                    "StaleSequence",
+                    f"sequence_no {sequence_no} already recorded for run '{run_id}'",
+                )
+            if state is not None:
+                conn.execute(
+                    "UPDATE engine.engine_runs SET state = %s, updated_at = %s WHERE run_id = %s",
+                    (state, now, run_id),
+                )
+            self._touch(conn, now)
+            conn.commit()
+            self.write_count += 1
+            return {
+                "run_id": run_id,
+                "sequence_no": sequence_no,
+                "epoch": epoch,
+                "event_type": event_type,
+                "state": state,
+                "recorded_at": now,
+            }
+
+    def list_runs(self, workspace_id: str, limit: int = 50) -> Tuple[List[Dict[str, Any]], str]:
+        if not isinstance(limit, int) or limit < 1 or limit > MAX_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, command_id, state, started_at, ended_at, receipt_ref
+                  FROM engine.engine_runs
+                 WHERE workspace_id = %s
+                 ORDER BY started_at ASC, run_id ASC
+                 LIMIT %s
+                """,
+                (workspace_id, limit),
+            ).fetchall()
+            runs = [
+                {
+                    "run_id": row["run_id"],
+                    "command_id": row["command_id"],
+                    "state": row["state"],
+                    "started_at": row["started_at"],
+                    "ended_at": row["ended_at"],
+                    "receipt_ref": row["receipt_ref"],
+                }
+                for row in rows
+            ]
+            meta = conn.execute(
+                "SELECT value FROM engine.ledger_meta WHERE key = 'updated_at'"
+            ).fetchone()
+            fetched_at = meta["value"] if meta else utc_now()
+            return runs, fetched_at
+
+    def rehydrate(self) -> Dict[str, int]:
+        """Startup recovery: queued stays claimable, running without outcome becomes
+        unknown (lease epoch bumped, never re-executed), terminal outcomes are kept."""
+        with self._connect() as conn:
+            now = utc_now()
+            conn.execute(
+                """
+                UPDATE engine.engine_runs
+                   SET state = 'unknown', lease_epoch = lease_epoch + 1, updated_at = %s
+                 WHERE state = 'running'
+                """,
+                (now,),
+            )
+            rows = conn.execute(
+                "SELECT state, COUNT(*) AS n FROM engine.engine_runs GROUP BY state"
+            ).fetchall()
+            conn.commit()
+        counts = {row["state"]: row["n"] for row in rows}
+        return {
+            "pending": counts.get("queued", 0),
+            "unknown": counts.get("unknown", 0),
+            "terminal": counts.get("succeeded", 0) + counts.get("failed", 0) + counts.get("cancelled", 0),
+        }

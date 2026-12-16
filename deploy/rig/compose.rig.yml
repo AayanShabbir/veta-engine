@@ -1,0 +1,29 @@
+# Rig deployment for veta-engine (P4b). Run from the repo root on the rig:
+#   docker compose -f deploy/rig/compose.rig.yml up -d --build
+# Rollback: docker compose -p veta-engine-p4b down (the vetaos database is kept; dropping it is owner-gated).
+name: veta-engine-p4b
+
+services:
+  veta-engine-p4b:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: veta-engine-p4b
+    restart: unless-stopped
+    env_file:
+      - ${HOME}/veta-ops/engine.env
+    ports:
+      - "127.0.0.1:${VETA_ENGINE_PORT}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
