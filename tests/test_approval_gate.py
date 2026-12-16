@@ -1,11 +1,15 @@
 import json
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
 
+from veta_engine import api
 from veta_engine.api import ApprovalRequest, app
 from veta_engine.auth import VetaSessionService
+from veta_engine.executor import MockExecutor
 
 client = TestClient(app)
 
@@ -181,3 +185,53 @@ def test_t8_succeeded_task_cannot_execute_twice():
     assert after.status_code == 200
     assert after.json()["tasks"][0]["status"] == "succeeded"
     assert after.json()["tasks"][0]["result"] == first_result
+
+
+def test_t9_concurrent_executes_run_executor_once():
+    headers = {
+        "X-Session-Token": "sess-aayan-01",
+        "X-Workspace-Id": "ws-vetaos-2026",
+    }
+    info = _intake(headers, "proj-t9")
+    protocol_id = info["protocol_id"]
+    approval = client.post(
+        f"/engine/v1/protocols/{protocol_id}/approval",
+        json={"approved_digest": info["protocol_digest"]},
+        headers=headers,
+    )
+    assert approval.status_code == 200, approval.text
+
+    class SlowCountingExecutor(MockExecutor):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def run_task(self, protocol_record, task):
+            with self.lock:
+                self.calls += 1
+            time.sleep(0.2)
+            return super().run_task(protocol_record, task)
+
+    executor = SlowCountingExecutor()
+    original = api.engine_protocol.executor
+    api.engine_protocol.executor = executor
+    try:
+        barrier = threading.Barrier(8)
+
+        def hit(_):
+            thread_client = TestClient(app)
+            barrier.wait()
+            return thread_client.post(
+                f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute",
+                headers=headers,
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            codes = list(pool.map(hit, range(8)))
+    finally:
+        api.engine_protocol.executor = original
+
+    assert executor.calls == 1
+    assert codes.count(200) == 1
+    assert codes.count(400) == 7
