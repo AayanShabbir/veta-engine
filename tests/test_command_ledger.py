@@ -69,8 +69,17 @@ def _concurrent_identical_submits(protocol_id, protocol_digest, command_id):
 
 
 @pytest.fixture
-def file_ledger(tmp_path, monkeypatch):
-    """Use an isolated file-backed ledger at head; on base there is no ledger to patch."""
+def file_ledger(api_env):
+    """Use an isolated ledger for the parametrized backend; on base there is no ledger to patch."""
+    if not hasattr(api_env, "command_ledger"):
+        yield None
+        return
+    yield api_env.command_ledger
+
+
+@pytest.fixture
+def sqlite_file_ledger(tmp_path, monkeypatch):
+    """SQLite-only ledger for tests that inspect SQLite file internals."""
     import veta_engine.api as api
 
     if not hasattr(api, "command_ledger"):
@@ -100,6 +109,26 @@ def test_e_two_runs_for_one_id(file_ledger):
 
 
 def _ledger_dump_sha256(db_path):
+    if db_path.startswith("postgresql://"):
+        import psycopg
+
+        with psycopg.connect(db_path) as conn:
+            tables = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'engine' AND table_name = ANY(%s) ORDER BY table_name",
+                    (["audit_events", "engine_runs", "ledger_meta"],),
+                )
+            ]
+            dump = {}
+            for table in tables:
+                cur = conn.execute(f"SELECT * FROM engine.{table};")
+                columns = [desc.name for desc in cur.description]
+                rows = [list(row) for row in cur.fetchall()]
+                rows.sort(key=lambda row: json.dumps(row, sort_keys=True, default=str))
+                dump[table] = {"columns": columns, "rows": rows}
+            return hashlib.sha256(json.dumps(dump, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     conn = sqlite3.connect(db_path, timeout=30.0)
     try:
         tables = [
@@ -172,9 +201,9 @@ def test_command_id_reuse_across_protocols_is_409_and_ledger_unchanged(file_ledg
     assert _ledger_dump_sha256(file_ledger.db_path) == before
 
 
-def test_stale_lease_epoch_rejected_409_superseded_unchanged(tmp_path):
-    db_path = str(tmp_path / "lease.db")
-    ledger = SQLiteCommandLedger(db_path=db_path)
+def test_stale_lease_epoch_rejected_409_superseded_unchanged(backend):
+    ledger = backend.make_ledger()
+    db_path = ledger.db_path
     run, _receipt, created = ledger.run_command(
         "cmd-lease", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-lease", "status": "succeeded"}
     )
@@ -189,9 +218,9 @@ def test_stale_lease_epoch_rejected_409_superseded_unchanged(tmp_path):
     assert _ledger_dump_sha256(db_path) == before
 
 
-def test_stale_and_repeated_sequence_rejected_409_unchanged(tmp_path):
-    db_path = str(tmp_path / "sequence.db")
-    ledger = SQLiteCommandLedger(db_path=db_path)
+def test_stale_and_repeated_sequence_rejected_409_unchanged(backend):
+    ledger = backend.make_ledger()
+    db_path = ledger.db_path
     run, _receipt, _created = ledger.run_command(
         "cmd-seq", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-seq", "status": "succeeded"}
     )
@@ -216,14 +245,23 @@ def test_stale_and_repeated_sequence_rejected_409_unchanged(tmp_path):
     assert _ledger_dump_sha256(db_path) == before
 
     ledger.append_event(run_id, 3, 1, "task_finished", state="succeeded")
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT sequence_no, epoch, event_type FROM audit_events WHERE run_id = ? ORDER BY sequence_no;",
-            (run_id,),
-        ).fetchall()
-    finally:
-        conn.close()
+    if backend.name == "postgres":
+        import psycopg
+
+        with psycopg.connect(backend.dsn) as conn:
+            rows = conn.execute(
+                "SELECT sequence_no, epoch, event_type FROM engine.audit_events WHERE run_id = %s ORDER BY sequence_no;",
+                (run_id,),
+            ).fetchall()
+    else:
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT sequence_no, epoch, event_type FROM audit_events WHERE run_id = ? ORDER BY sequence_no;",
+                (run_id,),
+            ).fetchall()
+        finally:
+            conn.close()
     assert rows == [(1, 1, "task_started"), (2, 1, "task_progress"), (3, 1, "task_finished")]
 
 
@@ -275,7 +313,7 @@ def test_get_ledger_runs_auth_contract_and_workspace_scope(file_ledger):
     assert all(r["command_id"] != command_id for r in other.json()["runs"])
 
 
-def test_get_ledger_runs_changes_nothing(file_ledger):
+def test_get_ledger_runs_changes_nothing(backend, file_ledger):
     import veta_engine.api as api
 
     client = TestClient(api.app)
@@ -286,9 +324,17 @@ def test_get_ledger_runs_changes_nothing(file_ledger):
 
     before_hash = _ledger_dump_sha256(file_ledger.db_path)
     before_writes = file_ledger.write_count
-    before_rows = sqlite3.connect(file_ledger.db_path).execute(
-        "SELECT run_id, sequence_no, epoch, event_type FROM audit_events ORDER BY run_id, sequence_no;"
-    ).fetchall()
+    if backend.name == "postgres":
+        import psycopg
+
+        with psycopg.connect(backend.dsn) as conn:
+            before_rows = conn.execute(
+                "SELECT run_id, sequence_no, epoch, event_type FROM engine.audit_events ORDER BY run_id, sequence_no;"
+            ).fetchall()
+    else:
+        before_rows = sqlite3.connect(file_ledger.db_path).execute(
+            "SELECT run_id, sequence_no, epoch, event_type FROM audit_events ORDER BY run_id, sequence_no;"
+        ).fetchall()
 
     bodies = []
     for _ in range(5):
@@ -296,9 +342,17 @@ def test_get_ledger_runs_changes_nothing(file_ledger):
         assert response.status_code == 200
         bodies.append(response.text)
 
-    after_rows = sqlite3.connect(file_ledger.db_path).execute(
-        "SELECT run_id, sequence_no, epoch, event_type FROM audit_events ORDER BY run_id, sequence_no;"
-    ).fetchall()
+    if backend.name == "postgres":
+        import psycopg
+
+        with psycopg.connect(backend.dsn) as conn:
+            after_rows = conn.execute(
+                "SELECT run_id, sequence_no, epoch, event_type FROM engine.audit_events ORDER BY run_id, sequence_no;"
+            ).fetchall()
+    else:
+        after_rows = sqlite3.connect(file_ledger.db_path).execute(
+            "SELECT run_id, sequence_no, epoch, event_type FROM audit_events ORDER BY run_id, sequence_no;"
+        ).fetchall()
     assert len(set(bodies)) == 1, "repeated GET bodies differ"
     assert _ledger_dump_sha256(file_ledger.db_path) == before_hash
     assert file_ledger.write_count == before_writes

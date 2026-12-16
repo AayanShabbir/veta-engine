@@ -297,7 +297,10 @@ class EngineProtocol:
                 raise PreExecutionValidationError("No executor configured on Engine")
 
             task.status = TaskStatus.RUNNING
-            self.store.save(record)
+            try:
+                self.store.save(record)
+            except ProtocolValidationError as exc:
+                raise PreExecutionValidationError(str(exc)) from exc
 
         try:
             receipt = self.executor.run_task(record, task)

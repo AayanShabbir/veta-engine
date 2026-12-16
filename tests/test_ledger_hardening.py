@@ -38,11 +38,9 @@ def _approve_protocol(client, project_id):
     return info
 
 
-def test_validation_rejection_persists_nothing_and_resubmit_runs_once(tmp_path, monkeypatch):
+def test_validation_rejection_persists_nothing_and_resubmit_runs_once(backend, api_env):
     import veta_engine.api as api
 
-    ledger = SQLiteCommandLedger(db_path=str(tmp_path / "ledger.db"))
-    monkeypatch.setattr(api, "command_ledger", ledger)
     client = TestClient(api.app)
     info = _approve_protocol(client, f"proj-f2-{uuid.uuid4().hex[:8]}")
     command_id = f"cmd-f2-{uuid.uuid4().hex[:8]}"
@@ -56,14 +54,7 @@ def test_validation_rejection_persists_nothing_and_resubmit_runs_once(tmp_path, 
     before_executor_runs = len(api.engine_protocol.executor.executed_runs)
     rejected = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
 
-    conn = sqlite3.connect(ledger.db_path)
-    try:
-        rows_after_rejection = conn.execute(
-            "SELECT run_id, state, receipt_ref FROM engine_runs WHERE command_id = ?;",
-            (command_id,),
-        ).fetchall()
-    finally:
-        conn.close()
+    rows_after_rejection = backend.run_rows(command_id, ["run_id", "state", "receipt_ref"])
 
     predecessor = client.post(
         "/engine/v1/tasks/submit",
@@ -87,14 +78,7 @@ def test_validation_rejection_persists_nothing_and_resubmit_runs_once(tmp_path, 
     assert replay.json()["receipt"] == receipt
     assert len(api.engine_protocol.executor.executed_runs) - before_executor_runs == 2
 
-    conn = sqlite3.connect(ledger.db_path)
-    try:
-        rows = conn.execute(
-            "SELECT state, receipt_ref FROM engine_runs WHERE command_id = ?;",
-            (command_id,),
-        ).fetchall()
-    finally:
-        conn.close()
+    rows = backend.run_rows(command_id, ["state", "receipt_ref"])
     assert len(rows) == 1
     assert rows[0][0] == "succeeded"
     assert rows[0][1] == receipt["run_id"]
@@ -186,16 +170,13 @@ def test_default_ledger_path_is_memory(monkeypatch):
     assert api.command_ledger.db_path == ":memory:"
 
 
-def test_file_ledger_survives_app_recreation(tmp_path, monkeypatch):
+def test_file_ledger_survives_app_recreation(backend, tmp_path, monkeypatch):
     import veta_engine.api as api
 
-    main_db = tmp_path / "engine-main.db"
-    ledger_db = tmp_path / "engine-ledger.db"
     command_id = f"cmd-durable-{uuid.uuid4().hex[:8]}"
     try:
         with monkeypatch.context() as patch_env:
-            patch_env.setenv("VETA_ENGINE_DB", str(main_db))
-            patch_env.setenv("VETA_ENGINE_LEDGER_DB", str(ledger_db))
+            backend.configure_env(patch_env)
             importlib.reload(api)
             client = TestClient(api.app)
             info = _approve_protocol(client, f"proj-durable-{uuid.uuid4().hex[:8]}")

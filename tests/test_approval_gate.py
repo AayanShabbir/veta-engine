@@ -11,10 +11,7 @@ from veta_engine.api import ApprovalRequest, app
 from veta_engine.auth import VetaSessionService
 from veta_engine.executor import MockExecutor
 
-client = TestClient(app)
-
-
-def _intake(headers, prefix):
+def _intake(client, headers, prefix):
     project_id = f"{prefix}-{uuid.uuid4().hex[:8]}"
     resp = client.post(
         "/engine/v1/projects/intake",
@@ -73,12 +70,13 @@ def test_t3_env_sessions_json_registers_token(monkeypatch):
     assert identity.can_access_workspace("ws-other") is False
 
 
-def test_t4_contributor_cannot_approve():
+def test_t4_contributor_cannot_approve(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "sess-restricted-worker",
         "X-Workspace-Id": "ws-restricted-alpha",
     }
-    info = _intake(headers, "proj-t4")
+    info = _intake(client, headers, "proj-t4")
     resp = client.post(
         f"/engine/v1/protocols/{info['protocol_id']}/approval",
         json={"approved_digest": info["protocol_digest"]},
@@ -91,12 +89,13 @@ def test_t4_contributor_cannot_approve():
     assert after.json()["approved_by"] is None
 
 
-def test_t5_engineer_cannot_approve():
+def test_t5_engineer_cannot_approve(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "sess-docker-test",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t5")
+    info = _intake(client, headers, "proj-t5")
     resp = client.post(
         f"/engine/v1/protocols/{info['protocol_id']}/approval",
         json={"approved_digest": info["protocol_digest"]},
@@ -109,13 +108,14 @@ def test_t5_engineer_cannot_approve():
     assert after.json()["approved_by"] is None
 
 
-def test_t6_lead_engineer_approval_records_auth_principal():
+def test_t6_lead_engineer_approval_records_auth_principal(api_env):
+    client = TestClient(api_env.app)
     assert "approver" not in ApprovalRequest.model_fields
     headers = {
         "X-Session-Token": "sess-aayan-01",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t6")
+    info = _intake(client, headers, "proj-t6")
     resp = client.post(
         f"/engine/v1/protocols/{info['protocol_id']}/approval",
         json={"approved_digest": info["protocol_digest"], "approver": "someone-else"},
@@ -128,12 +128,13 @@ def test_t6_lead_engineer_approval_records_auth_principal():
     assert after.json()["approved_by"] == "aayan"
 
 
-def test_t7_architect_can_approve():
+def test_t7_architect_can_approve(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "veta-sk-valid-token-12345",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t7")
+    info = _intake(client, headers, "proj-t7")
     resp = client.post(
         f"/engine/v1/protocols/{info['protocol_id']}/approval",
         json={"approved_digest": info["protocol_digest"]},
@@ -146,12 +147,13 @@ def test_t7_architect_can_approve():
     assert after.json()["approved_by"] == "aayan"
 
 
-def test_t8_succeeded_task_cannot_execute_twice():
+def test_t8_succeeded_task_cannot_execute_twice(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "sess-aayan-01",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t8")
+    info = _intake(client, headers, "proj-t8")
     protocol_id = info["protocol_id"]
     approval = client.post(
         f"/engine/v1/protocols/{protocol_id}/approval",
@@ -187,12 +189,13 @@ def test_t8_succeeded_task_cannot_execute_twice():
     assert after.json()["tasks"][0]["result"] == first_result
 
 
-def test_t9_concurrent_executes_run_executor_once():
+def test_t9_concurrent_executes_run_executor_once(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "sess-aayan-01",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t9")
+    info = _intake(client, headers, "proj-t9")
     protocol_id = info["protocol_id"]
     approval = client.post(
         f"/engine/v1/protocols/{protocol_id}/approval",
@@ -220,7 +223,7 @@ def test_t9_concurrent_executes_run_executor_once():
         barrier = threading.Barrier(8)
 
         def hit(_):
-            thread_client = TestClient(app)
+            thread_client = TestClient(api_env.app)
             barrier.wait()
             return thread_client.post(
                 f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute",
@@ -237,12 +240,13 @@ def test_t9_concurrent_executes_run_executor_once():
     assert codes.count(400) == 7
 
 
-def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds():
+def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds(api_env):
+    client = TestClient(api_env.app)
     headers = {
         "X-Session-Token": "sess-aayan-01",
         "X-Workspace-Id": "ws-vetaos-2026",
     }
-    info = _intake(headers, "proj-t10")
+    info = _intake(client, headers, "proj-t10")
     protocol_id = info["protocol_id"]
     approval = client.post(
         f"/engine/v1/protocols/{protocol_id}/approval",
@@ -266,7 +270,7 @@ def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds():
     original = api.engine_protocol.executor
     api.engine_protocol.executor = executor
     try:
-        crash_client = TestClient(app, raise_server_exceptions=False)
+        crash_client = TestClient(api_env.app, raise_server_exceptions=False)
         url = f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute"
         first = crash_client.post(url, headers=headers)
         assert first.status_code == 500, first.text

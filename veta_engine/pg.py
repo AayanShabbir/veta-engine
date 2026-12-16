@@ -4,6 +4,7 @@ Mirrors SQLiteProtocolStore and SQLiteCommandLedger method contracts. Bootstrap 
 idempotent CREATE ... IF NOT EXISTS with engine.schema_version = 1; no ALTERs.
 """
 import json
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -381,6 +382,10 @@ class PgCommandLedger(_PgBase):
         self.write_count = 0
         super().__init__(dsn)
 
+    @property
+    def db_path(self) -> str:
+        return self.dsn
+
     @staticmethod
     def _touch(conn: psycopg.Connection, ts: str):
         conn.execute(
@@ -437,7 +442,8 @@ class PgCommandLedger(_PgBase):
                 (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
             )
             if cur.rowcount == 1:
-                self._touch(conn, now)
+                # Never touch ledger_meta before the claim is kept; a pre-execution
+                # rejection deletes the claim and must leave every ledger row unchanged.
                 conn.commit()
             else:
                 row = conn.execute(
@@ -455,6 +461,27 @@ class PgCommandLedger(_PgBase):
                         "CommandIdConflict",
                         f"command_id '{command_id}' is already bound to a different command",
                     )
+                if row["state"] == "running" and row["receipt_json"] is None:
+                    # Winner committed its claim before executing; wait for its outcome so
+                    # an identical concurrent submit returns the same receipt as SQLite.
+                    conn.rollback()
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.01)
+                        with self._connect() as poll_conn:
+                            row = poll_conn.execute(
+                                "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+                            ).fetchone()
+                        if row is None or row["state"] != "running" or row["receipt_json"]:
+                            break
+                    if row is None:
+                        raise LedgerConflict(
+                            "RunNotFound",
+                            f"command_id '{command_id}' was released before it recorded an outcome",
+                            status_code=409,
+                        )
+                    receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+                    return self._run_row(row), receipt, False
                 receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
                 conn.commit()
                 return self._run_row(row), receipt, False

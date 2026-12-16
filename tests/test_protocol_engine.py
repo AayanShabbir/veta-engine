@@ -36,8 +36,8 @@ def test_invalid_workflow_selection_fails_closed():
         catalog.select(project_type="unknown-crypto", risk_class="critical", declared_intent="Run arbitrary script")
     assert "No supported workflow found" in str(exc.value)
 
-def test_protocol_intake_validation():
-    store = InMemoryProtocolStore()
+def test_protocol_intake_validation(backend):
+    store = backend.make_store()
     engine = EngineProtocol(store=store)
     
     # Missing required principal/workspace
@@ -55,8 +55,8 @@ def test_protocol_intake_validation():
         engine.intake_project(bad_intake)
     assert "principal_ref and workspace_id are required" in str(exc.value)
 
-def test_idempotent_project_intake_and_dag_materialization():
-    store = InMemoryProtocolStore()
+def test_idempotent_project_intake_and_dag_materialization(backend):
+    store = backend.make_store()
     engine = EngineProtocol(store=store)
     
     intake = ProjectIntake(
@@ -91,8 +91,8 @@ def test_idempotent_project_intake_and_dag_materialization():
     assert record2.protocol_digest == record.protocol_digest
     assert len(record2.tasks) == len(record.tasks)
 
-def test_execution_gate_requires_exact_approval():
-    store = InMemoryProtocolStore()
+def test_execution_gate_requires_exact_approval(backend):
+    store = backend.make_store()
     executor = MockExecutor()
     engine = EngineProtocol(store=store, executor=executor)
     
@@ -132,8 +132,8 @@ def test_execution_gate_requires_exact_approval():
     assert len(executor.executed_runs) == 1
     assert executor.executed_runs[0]["task_key"] == first_task.task_key
 
-def test_execution_rejects_tasks_with_unmet_dependencies():
-    store = InMemoryProtocolStore()
+def test_execution_rejects_tasks_with_unmet_dependencies(backend):
+    store = backend.make_store()
     executor = MockExecutor()
     engine = EngineProtocol(store=store, executor=executor)
     

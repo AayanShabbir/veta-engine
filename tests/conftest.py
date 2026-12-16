@@ -81,3 +81,83 @@ def pg_dsn(pg_cluster):
     yield f"postgresql://postgres@127.0.0.1:{pg_cluster['port']}/{dbname}"
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         conn.execute(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
+
+
+class _Backend:
+    """One test body, two backends: SQLite file store or ephemeral Postgres."""
+
+    def __init__(self, name, tmp_path, dsn):
+        self.name = name
+        self.dsn = dsn
+        self.engine_db = str(tmp_path / "engine.db")
+        self.ledger_db = str(tmp_path / "ledger.db")
+
+    def configure_env(self, env):
+        if self.name == "postgres":
+            env.setenv("VETA_ENGINE_DSN", self.dsn)
+            env.delenv("VETA_ENGINE_DB", raising=False)
+            env.delenv("VETA_ENGINE_LEDGER_DB", raising=False)
+        else:
+            env.delenv("VETA_ENGINE_DSN", raising=False)
+            env.setenv("VETA_ENGINE_DB", self.engine_db)
+            env.setenv("VETA_ENGINE_LEDGER_DB", self.ledger_db)
+
+    def make_store(self):
+        if self.name == "postgres":
+            from veta_engine.pg import PgProtocolStore
+
+            return PgProtocolStore(self.dsn)
+        from veta_engine.storage import SQLiteProtocolStore
+
+        return SQLiteProtocolStore(db_path=self.engine_db)
+
+    def make_ledger(self):
+        if self.name == "postgres":
+            from veta_engine.pg import PgCommandLedger
+
+            return PgCommandLedger(self.dsn)
+        from veta_engine.ledger import SQLiteCommandLedger
+
+        return SQLiteCommandLedger(db_path=self.ledger_db)
+
+    def run_rows(self, command_id, columns):
+        cols = ", ".join(columns)
+        if self.name == "postgres":
+            import psycopg
+
+            with psycopg.connect(self.dsn) as conn:
+                return conn.execute(
+                    f"SELECT {cols} FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+                ).fetchall()
+        import sqlite3
+
+        conn = sqlite3.connect(self.ledger_db)
+        try:
+            return conn.execute(
+                f"SELECT {cols} FROM engine_runs WHERE command_id = ?;", (command_id,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def backend(request, tmp_path):
+    dsn = request.getfixturevalue("pg_dsn") if request.param == "postgres" else None
+    return _Backend(request.param, tmp_path, dsn)
+
+
+@pytest.fixture
+def api_env(backend, monkeypatch):
+    """Reload veta_engine.api against the parametrized backend, then restore SQLite defaults."""
+    import importlib
+
+    import veta_engine.api as api
+
+    backend.configure_env(monkeypatch)
+    importlib.reload(api)
+    try:
+        yield api
+    finally:
+        for key in ("VETA_ENGINE_DSN", "VETA_ENGINE_DB", "VETA_ENGINE_LEDGER_DB"):
+            monkeypatch.delenv(key, raising=False)
+        importlib.reload(api)
