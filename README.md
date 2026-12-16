@@ -7,6 +7,9 @@ Canonical protocol coordinator, task graph, and execution runner for VetaOS.
 2. **Fail-Closed Security**: Sessions come from environment configuration; tasks cannot be run before explicit approval by a `lead_engineer` or `architect` with exact protocol digest verification, and a completed task cannot execute twice.
 3. **No Phantom Tasks**: Tasks must satisfy dependency prerequisites before admission.
 
+## Command Ledger Durability
+The command ledger defaults to SQLite `:memory:`, so ledger runs are not durable across process restarts. Set `VETA_ENGINE_LEDGER_DB` to a file path for durability. `VETA_ENGINE_DB` and `VETA_ENGINE_LEDGER_DB` must not resolve to the same file; startup fails with a configuration error if they do.
+
 ## Tests
 ```bash
 # Local testing
