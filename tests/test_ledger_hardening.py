@@ -1,4 +1,5 @@
 import importlib
+import os
 import sqlite3
 import time
 import uuid
@@ -122,6 +123,58 @@ def test_same_file_db_and_ledger_db_fails_fast_naming_env_vars(tmp_path, monkeyp
     assert elapsed < 2.0, f"construction took {elapsed:.2f}s"
     message = str(raised)
     assert "VETA_ENGINE_DB" in message and "VETA_ENGINE_LEDGER_DB" in message
+
+
+def _reload_with_db_paths(monkeypatch, main_db, ledger_db):
+    import veta_engine.api as api
+
+    with monkeypatch.context() as patch_env:
+        patch_env.setenv("VETA_ENGINE_DB", str(main_db))
+        patch_env.setenv("VETA_ENGINE_LEDGER_DB", str(ledger_db))
+        started = time.monotonic()
+        raised = None
+        try:
+            importlib.reload(api)
+        except Exception as exc:
+            raised = exc
+        elapsed = time.monotonic() - started
+    importlib.reload(api)
+    return raised, elapsed
+
+
+def test_same_file_hardlink_ledger_db_fails_fast(tmp_path, monkeypatch):
+    shared_file = tmp_path / "engine.db"
+    shared_file.write_bytes(b"")
+    alias = tmp_path / "ledger-hardlink.db"
+    os.link(shared_file, alias)
+
+    raised, elapsed = _reload_with_db_paths(monkeypatch, shared_file, alias)
+
+    assert raised is not None, "hardlink VETA_ENGINE_LEDGER_DB to VETA_ENGINE_DB was accepted"
+    assert elapsed < 2.0, f"construction took {elapsed:.2f}s"
+    message = str(raised)
+    assert "VETA_ENGINE_DB" in message and "VETA_ENGINE_LEDGER_DB" in message
+
+
+def test_same_file_case_variant_ledger_db_depends_on_volume(tmp_path, monkeypatch):
+    shared_file = tmp_path / "engine.db"
+    shared_file.write_bytes(b"")
+    variant = tmp_path / "ENGINE.DB"
+    case_insensitive = variant.exists() and os.path.samefile(shared_file, variant)
+
+    raised, elapsed = _reload_with_db_paths(monkeypatch, shared_file, variant)
+
+    if case_insensitive:
+        assert raised is not None, (
+            "case-variant VETA_ENGINE_LEDGER_DB on a case-insensitive volume was accepted"
+        )
+        assert elapsed < 2.0, f"construction took {elapsed:.2f}s"
+        message = str(raised)
+        assert "VETA_ENGINE_DB" in message and "VETA_ENGINE_LEDGER_DB" in message
+    else:
+        assert raised is None, f"distinct case-variant file was rejected: {raised}"
+        assert variant.exists()
+        assert not os.path.samefile(shared_file, variant)
 
 
 def test_default_ledger_path_is_memory(monkeypatch):
