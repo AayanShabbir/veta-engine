@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import uuid
 import time
 from typing import List, Dict, Optional, Any
@@ -31,10 +32,6 @@ ROUTER_URL = os.getenv("VETA_ROUTER_URL", "http://veta-router:8001")
 router_client = VetaRouterClient(router_url=ROUTER_URL)
 session_service = VetaSessionService()
 
-# Persistent SQLite protocol store (uses VETA_ENGINE_DB or memory)
-db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
-ledger_db_path = os.getenv("VETA_ENGINE_LEDGER_DB", ":memory:")
-
 
 def _same_db_file(first: str, second: str) -> bool:
     try:
@@ -45,21 +42,47 @@ def _same_db_file(first: str, second: str) -> bool:
         )
 
 
-store = SQLiteProtocolStore(db_path=db_path)
-# Compare after the store opens the main DB so inode identity (symlinks, hardlinks,
-# case variants) is visible; the ledger path is not opened yet.
-if (
-    db_path != ":memory:"
-    and ledger_db_path != ":memory:"
-    and _same_db_file(db_path, ledger_db_path)
-):
-    raise RuntimeError(
-        "Invalid configuration: VETA_ENGINE_DB and VETA_ENGINE_LEDGER_DB resolve to the same file "
-        f"({os.path.realpath(db_path)!r}); use distinct file paths or leave both at ':memory:'"
+logger = logging.getLogger("veta_engine")
+# uvicorn's default logging config prints "uvicorn.error" at INFO with no extra setup.
+uvicorn_logger = logging.getLogger("uvicorn.error")
+
+dsn = os.getenv("VETA_ENGINE_DSN", "").strip()
+if dsn:
+    # Postgres backend: protocol store and command ledger both live in schema engine.
+    from veta_engine.pg import PgCommandLedger, PgProtocolStore
+
+    store = PgProtocolStore(dsn)
+    command_ledger = PgCommandLedger(dsn)
+    rehydrated = command_ledger.rehydrate()
+    rehydrate_args = (
+        "REHYDRATE pending=%d unknown=%d terminal=%d",
+        rehydrated["pending"],
+        rehydrated["unknown"],
+        rehydrated["terminal"],
     )
+    logger.info(*rehydrate_args)
+    uvicorn_logger.info(*rehydrate_args)
+else:
+    # Persistent SQLite protocol store (uses VETA_ENGINE_DB or memory)
+    db_path = os.getenv("VETA_ENGINE_DB", ":memory:")
+    ledger_db_path = os.getenv("VETA_ENGINE_LEDGER_DB", ":memory:")
+
+    store = SQLiteProtocolStore(db_path=db_path)
+    # Compare after the store opens the main DB so inode identity (symlinks, hardlinks,
+    # case variants) is visible; the ledger path is not opened yet.
+    if (
+        db_path != ":memory:"
+        and ledger_db_path != ":memory:"
+        and _same_db_file(db_path, ledger_db_path)
+    ):
+        raise RuntimeError(
+            "Invalid configuration: VETA_ENGINE_DB and VETA_ENGINE_LEDGER_DB resolve to the same file "
+            f"({os.path.realpath(db_path)!r}); use distinct file paths or leave both at ':memory:'"
+        )
+    command_ledger = SQLiteCommandLedger(db_path=ledger_db_path)
+
 executor = MockExecutor()
 engine_protocol = EngineProtocol(store=store, catalog=WorkflowCatalog.default(), executor=executor)
-command_ledger = SQLiteCommandLedger(db_path=ledger_db_path)
 
 class ProjectIntakeRequest(BaseModel):
     project_id: str = Field(..., description="Unique client project identifier")

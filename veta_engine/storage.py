@@ -11,6 +11,38 @@ from veta_engine.protocol import (
     ProtocolValidationError,
 )
 
+def validate_record(record: ProtocolRecord):
+    if not record.protocol_id or not record.project_id:
+        raise ProtocolValidationError("protocol_id and project_id are required")
+    if not isinstance(record.state, ProtocolState):
+        if isinstance(record.state, str):
+            try:
+                record.state = ProtocolState(record.state)
+            except ValueError:
+                raise ProtocolValidationError(f"Invalid protocol state: {record.state}")
+        else:
+            raise ProtocolValidationError(f"Invalid protocol state type: {type(record.state)}")
+
+    # Validate task states and DAG predecessor consistency
+    task_keys = {t.task_key for t in record.tasks}
+    for t in record.tasks:
+        if not t.task_key:
+            raise ProtocolValidationError("Task task_key is required")
+        if not isinstance(t.status, TaskStatus):
+            if isinstance(t.status, str):
+                try:
+                    t.status = TaskStatus(t.status)
+                except ValueError:
+                    raise ProtocolValidationError(f"Invalid task status: {t.status}")
+            else:
+                raise ProtocolValidationError(f"Invalid task status type: {type(t.status)}")
+        for pred in t.predecessors:
+            if pred not in task_keys:
+                raise ProtocolValidationError(
+                    f"Task '{t.task_key}' references non-existent predecessor '{pred}' in protocol '{record.protocol_id}'"
+                )
+
+
 class SQLiteProtocolStore:
     """Persistent, ACID-compliant SQLite storage backend for Veta Engine.
     
@@ -141,35 +173,7 @@ class SQLiteProtocolStore:
                     conn.close()
 
     def _validate_record(self, record: ProtocolRecord):
-        if not record.protocol_id or not record.project_id:
-            raise ProtocolValidationError("protocol_id and project_id are required")
-        if not isinstance(record.state, ProtocolState):
-            if isinstance(record.state, str):
-                try:
-                    record.state = ProtocolState(record.state)
-                except ValueError:
-                    raise ProtocolValidationError(f"Invalid protocol state: {record.state}")
-            else:
-                raise ProtocolValidationError(f"Invalid protocol state type: {type(record.state)}")
-
-        # Validate task states and DAG predecessor consistency
-        task_keys = {t.task_key for t in record.tasks}
-        for t in record.tasks:
-            if not t.task_key:
-                raise ProtocolValidationError("Task task_key is required")
-            if not isinstance(t.status, TaskStatus):
-                if isinstance(t.status, str):
-                    try:
-                        t.status = TaskStatus(t.status)
-                    except ValueError:
-                        raise ProtocolValidationError(f"Invalid task status: {t.status}")
-                else:
-                    raise ProtocolValidationError(f"Invalid task status type: {type(t.status)}")
-            for pred in t.predecessors:
-                if pred not in task_keys:
-                    raise ProtocolValidationError(
-                        f"Task '{t.task_key}' references non-existent predecessor '{pred}' in protocol '{record.protocol_id}'"
-                    )
+        validate_record(record)
 
     def save(self, record: ProtocolRecord):
         """Atomically persist or update ProtocolRecord, tasks, predecessors, and idempotency key.
