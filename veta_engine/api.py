@@ -13,6 +13,7 @@ from veta_engine.protocol import (
     ProtocolValidationError,
     WorkflowCatalog,
     ProtocolState,
+    command_content_sha256,
 )
 from veta_engine.storage import SQLiteProtocolStore
 from veta_engine.executor import MockExecutor
@@ -80,6 +81,15 @@ else:
             f"({os.path.realpath(db_path)!r}); use distinct file paths or leave both at ':memory:'"
         )
     command_ledger = SQLiteCommandLedger(db_path=ledger_db_path)
+    rehydrated = command_ledger.rehydrate()
+    rehydrate_args = (
+        "REHYDRATE pending=%d unknown=%d terminal=%d",
+        rehydrated["pending"],
+        rehydrated["unknown"],
+        rehydrated["terminal"],
+    )
+    logger.info(*rehydrate_args)
+    uvicorn_logger.info(*rehydrate_args)
 
 executor = MockExecutor()
 engine_protocol = EngineProtocol(store=store, catalog=WorkflowCatalog.default(), executor=executor)
@@ -343,6 +353,42 @@ def approve_protocol(protocol_id: str, req: ApprovalRequest, auth: dict = Depend
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
+@app.post("/engine/v1/commands/{command_id}/approval")
+def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    if auth["role"] not in ("lead_engineer", "architect"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approval requires role lead_engineer or architect"
+        )
+    try:
+        approval = command_ledger.approve_command(
+            command_id=command_id,
+            content_sha256=req.approved_digest,
+            approver=auth["principal_id"],
+            workspace_id=auth["workspace_id"],
+        )
+    except ProtocolValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return {
+        "status": "approved",
+        "command_id": approval["command_id"],
+        "content_sha256": approval["content_sha256"],
+        "approved_by": approval["approved_by"],
+        "approved_at": approval["approved_at"],
+        "expires_at": approval["expires_at"],
+    }
+
+@app.post("/engine/v1/commands/{command_id}/cancel")
+def cancel_command(command_id: str, auth: dict = Depends(verify_session_auth)):
+    try:
+        run = command_ledger.cancel_command(
+            command_id=command_id,
+            workspace_id=auth["workspace_id"],
+        )
+    except LedgerConflict as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return {"status": "cancelled", "command_id": command_id, "run": run}
+
 @app.post("/engine/v1/protocols/{protocol_id}/tasks/{task_key}/execute")
 def execute_task(protocol_id: str, task_key: str, auth: dict = Depends(verify_session_auth)):
     record = store.get(protocol_id)
@@ -434,10 +480,17 @@ def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(ve
 
     try:
         if req.command_id is not None:
+            content_sha256 = command_content_sha256(
+                task_key=req.task_key,
+                command=req.command,
+                protocol_id=req.protocol_id,
+                protocol_digest=req.protocol_digest,
+            )
             try:
                 run, receipt, _created = command_ledger.run_command(
                     command_id=req.command_id,
                     workspace_id=auth["workspace_id"],
+                    content_sha256=content_sha256,
                     protocol_id=req.protocol_id,
                     task_key=req.task_key,
                     execute_fn=lambda _run_id: engine_protocol.execute_task(
@@ -447,6 +500,22 @@ def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(ve
             except LedgerConflict as e:
                 raise HTTPException(status_code=e.status_code, detail=str(e))
             if receipt is None:
+                if run["state"] == "unknown":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=str(LedgerConflict(
+                            "outcome_unknown",
+                            f"command '{req.command_id}' has unknown outcome and is not re-executed",
+                        )),
+                    )
+                if run["state"] == "cancelled":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=str(LedgerConflict(
+                            "command_cancelled",
+                            f"command '{req.command_id}' was cancelled",
+                        )),
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Command '{req.command_id}' already recorded with state '{run['state']}' and no receipt"

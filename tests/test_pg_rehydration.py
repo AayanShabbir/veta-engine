@@ -13,6 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
+from approval_support import approve_submit
+
 AUTH_HEADERS = {
     "X-Session-Token": "sess-aayan-01",
     "X-Workspace-Id": "ws-vetaos-2026",
@@ -54,14 +56,16 @@ def test_dsn_ledger_record_survives_app_recreation(pg_dsn, monkeypatch):
             importlib.reload(api)
             client = TestClient(api.app)
             info = _approve_protocol(client, f"proj-pg-{uuid.uuid4().hex[:8]}")
+            payload = {
+                "task_key": "context_repo_inventory",
+                "protocol_id": info["protocol_id"],
+                "protocol_digest": info["protocol_digest"],
+                "command_id": command_id,
+            }
+            approve_submit(client, command_id, payload)
             submitted = client.post(
                 "/engine/v1/tasks/submit",
-                json={
-                    "task_key": "context_repo_inventory",
-                    "protocol_id": info["protocol_id"],
-                    "protocol_digest": info["protocol_digest"],
-                    "command_id": command_id,
-                },
+                json=payload,
                 headers=AUTH_HEADERS,
             )
             assert submitted.status_code == 200, submitted.text
@@ -113,8 +117,9 @@ def test_crash_during_execute_rehydrates_unknown_and_never_reexecutes(pg_dsn, mo
             patch_env.delenv("VETA_ENGINE_DB", raising=False)
             patch_env.delenv("VETA_ENGINE_LEDGER_DB", raising=False)
             ledger = PgCommandLedger(pg_dsn)
+            ledger.approve_command(command_id, "sha-crash", "aayan", "ws-vetaos-2026")
             with pytest.raises(_SimulatedCrash):
-                ledger.run_command(command_id, "ws-vetaos-2026", crash)
+                ledger.run_command(command_id, "ws-vetaos-2026", crash, content_sha256="sha-crash")
             assert len(calls) == 1
 
             importlib.reload(api)
@@ -129,7 +134,7 @@ def test_crash_during_execute_rehydrates_unknown_and_never_reexecutes(pg_dsn, mo
                 return {"run_id": "exec-again", "status": "succeeded"}
 
             run, receipt, executed = api.command_ledger.run_command(
-                command_id, "ws-vetaos-2026", execute_again
+                command_id, "ws-vetaos-2026", execute_again, content_sha256="sha-crash"
             )
             assert executed is False
             assert run["state"] == "unknown"

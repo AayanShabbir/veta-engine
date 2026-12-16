@@ -9,6 +9,7 @@ import pytest
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
+from approval_support import approve_run, approve_submit
 from veta_engine.ledger import LedgerConflict, utc_now
 from veta_engine.executor import MockExecutor
 from veta_engine.pg import PgCommandLedger, PgProtocolStore
@@ -114,15 +115,18 @@ def _approve_protocol(client, project_id):
     return info
 
 
-def _submit_command(client, info, command_id):
+def _submit_command(client, info, command_id, approve=True):
+    payload = {
+        "task_key": "context_repo_inventory",
+        "protocol_id": info["protocol_id"],
+        "protocol_digest": info["protocol_digest"],
+        "command_id": command_id,
+    }
+    if approve:
+        approve_submit(client, command_id, payload)
     return client.post(
         "/engine/v1/tasks/submit",
-        json={
-            "task_key": "context_repo_inventory",
-            "protocol_id": info["protocol_id"],
-            "protocol_digest": info["protocol_digest"],
-            "command_id": command_id,
-        },
+        json=payload,
         headers=AUTH_HEADERS,
     )
 
@@ -217,18 +221,21 @@ def test_pg_command_ledger_idempotency_conflict_lease_and_events(pg_dsn):
         calls.append(_run_id)
         return {"run_id": "exec-a", "status": "succeeded"}
 
-    run, receipt, created = ledger.run_command("cmd-a", WS, execute)
+    approve_run(ledger, "cmd-a", "sha-a")
+    run, receipt, created = ledger.run_command("cmd-a", WS, execute, content_sha256="sha-a")
     assert created is True and len(calls) == 1
     assert run["state"] == "succeeded" and run["receipt_ref"] == "exec-a"
 
-    replay_run, replay_receipt, replay_created = ledger.run_command("cmd-a", WS, execute)
+    replay_run, replay_receipt, replay_created = ledger.run_command(
+        "cmd-a", WS, execute, content_sha256="sha-a"
+    )
     assert replay_created is False
     assert replay_run["run_id"] == run["run_id"]
     assert replay_receipt == receipt
     assert len(calls) == 1
 
     with pytest.raises(LedgerConflict) as exc:
-        ledger.run_command("cmd-a", "ws-other", execute)
+        ledger.run_command("cmd-a", "ws-other", execute, content_sha256="sha-a")
     assert exc.value.code == "CommandIdConflict" and exc.value.status_code == 409
 
     def reject(_run_id):
@@ -236,8 +243,9 @@ def test_pg_command_ledger_idempotency_conflict_lease_and_events(pg_dsn):
 
         raise PreExecutionValidationError("unmet dependencies")
 
+    approve_run(ledger, "cmd-rejected", "sha-rejected")
     with pytest.raises(ProtocolValidationError):
-        ledger.run_command("cmd-rejected", WS, reject)
+        ledger.run_command("cmd-rejected", WS, reject, content_sha256="sha-rejected")
     assert _fetch_run(pg_dsn, "cmd-rejected") is None
 
     assert ledger.acquire_lease(run["run_id"], "worker-a", 0) == 1
@@ -272,6 +280,7 @@ def test_pg_command_ledger_idempotency_conflict_lease_and_events(pg_dsn):
 
 def test_pg_ledger_concurrent_identical_command_runs_once(pg_dsn):
     ledger = PgCommandLedger(pg_dsn)
+    approve_run(ledger, "cmd-concurrent", "sha-concurrent")
     barrier = threading.Barrier(2)
     results = []
     calls = []
@@ -283,6 +292,7 @@ def test_pg_ledger_concurrent_identical_command_runs_once(pg_dsn):
                 "cmd-concurrent",
                 WS,
                 lambda _run_id: (calls.append(_run_id), {"run_id": "exec-c", "status": "succeeded"})[1],
+                content_sha256="sha-concurrent",
             )
         )
 
@@ -299,8 +309,10 @@ def test_pg_ledger_concurrent_identical_command_runs_once(pg_dsn):
 
 def test_rehydrate_keeps_terminal_and_pending_and_fences_running(pg_dsn):
     ledger = PgCommandLedger(pg_dsn)
+    approve_run(ledger, "cmd-terminal", "sha-terminal")
     run, _receipt, created = ledger.run_command(
-        "cmd-terminal", WS, lambda _run_id: {"run_id": "exec-term", "status": "succeeded"}
+        "cmd-terminal", WS, lambda _run_id: {"run_id": "exec-term", "status": "succeeded"},
+        content_sha256="sha-terminal",
     )
     assert created is True
     _insert_raw_run(pg_dsn, "run-pending-1", "cmd-pending", "queued", lease_epoch=0)
@@ -387,12 +399,12 @@ def test_e2e_recreation_terminal_unchanged_claimed_unknown_executor_not_recalled
             assert inflight["lease_epoch"] == 2
 
             recreated = TestClient(api.app)
-            replay_inflight = _submit_command(recreated, info, command_inflight)
+            replay_inflight = _submit_command(recreated, info, command_inflight, approve=False)
             assert replay_inflight.status_code == 409, replay_inflight.text
             assert "unknown" in replay_inflight.json()["detail"]
             assert len(api.engine_protocol.executor.executed_runs) == 0
 
-            replay_terminal = _submit_command(recreated, info, command_terminal)
+            replay_terminal = _submit_command(recreated, info, command_terminal, approve=False)
             assert replay_terminal.status_code == 200, replay_terminal.text
             assert replay_terminal.json()["receipt"] == receipt
             assert len(api.engine_protocol.executor.executed_runs) == 0

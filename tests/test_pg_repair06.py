@@ -4,6 +4,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+from approval_support import approve_submit
 from veta_engine.protocol import PreExecutionValidationError
 
 AUTH_HEADERS = {
@@ -50,13 +51,6 @@ class _CountingMarkerExecutor:
 def test_executor_raised_pre_execution_marker_never_releases_claim(
     backend, api_env, tmp_path, request
 ):
-    if backend.name == "sqlite":
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason="pre-existing SQLite ledger rollback; carried to P4b-2",
-            )
-        )
     api = api_env
     client = TestClient(api.app)
     info = _approve_protocol(client, f"proj-r06-{uuid.uuid4().hex[:8]}")
@@ -67,6 +61,7 @@ def test_executor_raised_pre_execution_marker_never_releases_claim(
         "protocol_digest": info["protocol_digest"],
         "command_id": command_id,
     }
+    approve_submit(client, command_id, payload)
     side_effect_path = tmp_path / "side_effects.log"
     executor = _CountingMarkerExecutor(side_effect_path)
     api.engine_protocol.executor = executor

@@ -10,6 +10,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+from approval_support import approve_run, approve_submit
 from veta_engine.ledger import LedgerConflict, SQLiteCommandLedger
 
 UTC_INSTANT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
@@ -46,17 +47,18 @@ def _approve_protocol(client, project_id):
 def _concurrent_identical_submits(protocol_id, protocol_digest, command_id):
     import veta_engine.api as api
 
+    payload = {
+        "task_key": "context_repo_inventory",
+        "protocol_id": protocol_id,
+        "protocol_digest": protocol_digest,
+        "command_id": command_id,
+    }
+    approve_submit(TestClient(api.app), command_id, payload)
     barrier = threading.Barrier(2)
     responses = [None, None]
 
     def submit(index):
         client = TestClient(api.app)
-        payload = {
-            "task_key": "context_repo_inventory",
-            "protocol_id": protocol_id,
-            "protocol_digest": protocol_digest,
-            "command_id": command_id,
-        }
         barrier.wait()
         responses[index] = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
 
@@ -149,15 +151,18 @@ def _ledger_dump_sha256(db_path):
         conn.close()
 
 
-def _submit_command(client, protocol_id, protocol_digest, command_id):
+def _submit_command(client, protocol_id, protocol_digest, command_id, approve=True):
+    payload = {
+        "task_key": "context_repo_inventory",
+        "protocol_id": protocol_id,
+        "protocol_digest": protocol_digest,
+        "command_id": command_id,
+    }
+    if approve:
+        approve_submit(client, command_id, payload)
     return client.post(
         "/engine/v1/tasks/submit",
-        json={
-            "task_key": "context_repo_inventory",
-            "protocol_id": protocol_id,
-            "protocol_digest": protocol_digest,
-            "command_id": command_id,
-        },
+        json=payload,
         headers=AUTH_HEADERS,
     )
 
@@ -195,7 +200,7 @@ def test_command_id_reuse_across_protocols_is_409_and_ledger_unchanged(file_ledg
     first = _submit_command(client, info_a["protocol_id"], info_a["protocol_digest"], command_id)
     assert first.status_code == 200, first.text
     before = _ledger_dump_sha256(file_ledger.db_path)
-    second = _submit_command(client, info_b["protocol_id"], info_b["protocol_digest"], command_id)
+    second = _submit_command(client, info_b["protocol_id"], info_b["protocol_digest"], command_id, approve=False)
     assert second.status_code == 409
     assert "CommandIdConflict" in second.json()["detail"]
     assert _ledger_dump_sha256(file_ledger.db_path) == before
@@ -204,8 +209,10 @@ def test_command_id_reuse_across_protocols_is_409_and_ledger_unchanged(file_ledg
 def test_stale_lease_epoch_rejected_409_superseded_unchanged(backend):
     ledger = backend.make_ledger()
     db_path = ledger.db_path
+    approve_run(ledger, "cmd-lease", "sha-lease")
     run, _receipt, created = ledger.run_command(
-        "cmd-lease", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-lease", "status": "succeeded"}
+        "cmd-lease", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-lease", "status": "succeeded"},
+        content_sha256="sha-lease",
     )
     assert created is True
     assert ledger.acquire_lease(run["run_id"], "worker-a", expected_epoch=0) == 1
@@ -221,8 +228,10 @@ def test_stale_lease_epoch_rejected_409_superseded_unchanged(backend):
 def test_stale_and_repeated_sequence_rejected_409_unchanged(backend):
     ledger = backend.make_ledger()
     db_path = ledger.db_path
+    approve_run(ledger, "cmd-seq", "sha-seq")
     run, _receipt, _created = ledger.run_command(
-        "cmd-seq", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-seq", "status": "succeeded"}
+        "cmd-seq", "ws-vetaos-2026", lambda _run_id: {"run_id": "exec-seq", "status": "succeeded"},
+        content_sha256="sha-seq",
     )
     run_id = run["run_id"]
     assert ledger.acquire_lease(run_id, "worker-a", expected_epoch=0) == 1
@@ -364,10 +373,12 @@ def test_backup_restore_drill_preserves_ledger_sha256(tmp_path):
     backup_path = str(tmp_path / "drill-backup.db")
     ledger = SQLiteCommandLedger(db_path=db_path)
     for idx in range(2):
+        approve_run(ledger, f"cmd-drill-{idx}", f"sha-drill-{idx}")
         ledger.run_command(
             f"cmd-drill-{idx}",
             "ws-vetaos-2026",
             lambda _run_id, idx=idx: {"run_id": f"exec-drill-{idx}", "status": "succeeded"},
+            content_sha256=f"sha-drill-{idx}",
             protocol_id="proto-drill",
             task_key="context_repo_inventory",
         )

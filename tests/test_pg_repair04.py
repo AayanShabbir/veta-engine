@@ -6,6 +6,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
+from approval_support import approve_submit
 from veta_engine.protocol import ProtocolValidationError
 
 AUTH_HEADERS = {
@@ -89,6 +90,7 @@ def test_pre_run_store_validation_rejection_releases_claim_and_resubmit_runs_onc
         "protocol_digest": info["protocol_digest"],
         "command_id": command_id,
     }
+    approve_submit(client, command_id, payload)
 
     store = api.engine_protocol.store
     original_save = store.save
@@ -131,6 +133,7 @@ def test_rejected_submit_leaves_every_ledger_table_unchanged(backend, api_env):
         "protocol_digest": info["protocol_digest"],
         "command_id": command_id,
     }
+    approve_submit(client, command_id, payload)
 
     before = _ledger_snapshot(backend)
     rejected = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)

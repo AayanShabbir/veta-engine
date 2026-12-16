@@ -27,10 +27,13 @@ def test_validation_error_after_executor_side_effect_never_reruns(pg_dsn):
             raise ProtocolValidationError("rejected after side effect")
         return {"run_id": "exec-rerun", "status": "succeeded"}
 
+    ledger.approve_command("cmd-val-after-side", "sha-val-after-side", "aayan", WS)
     with pytest.raises(ProtocolValidationError):
-        ledger.run_command("cmd-val-after-side", WS, execute)
+        ledger.run_command("cmd-val-after-side", WS, execute, content_sha256="sha-val-after-side")
 
-    run, receipt, executed = ledger.run_command("cmd-val-after-side", WS, execute)
+    run, receipt, executed = ledger.run_command(
+        "cmd-val-after-side", WS, execute, content_sha256="sha-val-after-side"
+    )
 
     assert len(side_effects) == 1
     assert executed is False
@@ -48,7 +51,10 @@ def test_fenced_outcome_write_returns_stored_state_not_success(pg_dsn):
         PgCommandLedger(pg_dsn).rehydrate()
         return {"run_id": "exec-fenced", "status": "succeeded"}
 
-    run, receipt, executed = ledger.run_command("cmd-fenced", WS, execute)
+    ledger.approve_command("cmd-fenced", "sha-fenced", "aayan", WS)
+    run, receipt, executed = ledger.run_command(
+        "cmd-fenced", WS, execute, content_sha256="sha-fenced"
+    )
 
     assert executed is True
     assert run["state"] != "succeeded"

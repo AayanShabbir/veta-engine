@@ -8,6 +8,8 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
+from approval_support import approve_submit
+
 AUTH_HEADERS = {
     "X-Session-Token": "sess-aayan-01",
     "X-Workspace-Id": "ws-vetaos-2026",
@@ -47,6 +49,7 @@ def _run_scenario(client, info, command_id, before_runs, observe_after_rejection
         "protocol_digest": info["protocol_digest"],
         "command_id": command_id,
     }
+    approve_submit(client, command_id, payload)
     rejected = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
     calls_after_rejection = len(api.engine_protocol.executor.executed_runs) - before_runs
     rejected_state = observe_after_rejection()
