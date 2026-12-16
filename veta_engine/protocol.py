@@ -303,7 +303,11 @@ class EngineProtocol:
                 raise PreExecutionValidationError(str(exc)) from exc
 
         try:
-            receipt = self.executor.run_task(record, task)
+            try:
+                receipt = self.executor.run_task(record, task)
+            except PreExecutionValidationError as exc:
+                # The executor ran; the marker may only originate before this call.
+                raise ProtocolValidationError(str(exc)) from exc
         except Exception:
             try:
                 with self._claim_lock:
