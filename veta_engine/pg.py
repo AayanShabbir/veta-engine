@@ -22,19 +22,12 @@ from veta_engine.protocol import (
     ProtocolState,
     TaskStatus,
     ProtocolValidationError,
+    PreExecutionValidationError,
 )
 from veta_engine.storage import validate_record
 
 
 SCHEMA_VERSION = 1
-
-
-class PreExecutionValidationError(ProtocolValidationError):
-    """Validation rejection raised before the executor is entered.
-
-    Only this error releases the command_id claim. Once execute_fn is invoked,
-    any exception (ProtocolValidationError included) keeps the claim.
-    """
 
 
 _SCHEMA_STATEMENTS = [
