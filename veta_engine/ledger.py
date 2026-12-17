@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -24,6 +25,22 @@ def content_approval_key(workspace_id: str, content_sha256: str) -> str:
     return f"content:{workspace_id}:{content_sha256}"
 
 
+def approval_ttl_from_env() -> float:
+    """Parse VETA_APPROVAL_TTL_S: finite seconds > 0, else refuse configuration."""
+    raw = os.getenv("VETA_APPROVAL_TTL_S", "900")
+    try:
+        ttl_s = float(raw)
+    except ValueError as exc:
+        raise ProtocolValidationError(
+            f"VETA_APPROVAL_TTL_S must be a finite number > 0, got {raw!r}"
+        ) from exc
+    if not math.isfinite(ttl_s) or ttl_s <= 0:
+        raise ProtocolValidationError(
+            f"VETA_APPROVAL_TTL_S must be a finite number > 0, got {raw!r}"
+        )
+    return ttl_s
+
+
 class LedgerConflict(Exception):
     """Fencing/sequence rejection. status_code is the HTTP status a route must return."""
 
@@ -44,6 +61,7 @@ class SQLiteCommandLedger:
     SCHEMA_VERSION = 1
 
     def __init__(self, db_path: str = ":memory:", clock: Optional[Callable[[], float]] = None):
+        approval_ttl_from_env()  # fail closed at startup on invalid config
         self.db_path = db_path
         self.clock = clock or time.time
         self._lock = threading.RLock()
@@ -197,15 +215,9 @@ class SQLiteCommandLedger:
         if not approver or not workspace_id:
             raise ProtocolValidationError("approver and workspace_id are required")
         if ttl_s is None:
-            raw_ttl = os.getenv("VETA_APPROVAL_TTL_S", "900")
-            try:
-                ttl_s = float(raw_ttl)
-            except ValueError as exc:
-                raise ProtocolValidationError(
-                    f"VETA_APPROVAL_TTL_S must be a number, got {raw_ttl!r}"
-                ) from exc
-        if ttl_s <= 0:
-            raise ProtocolValidationError("approval TTL must be positive")
+            ttl_s = approval_ttl_from_env()
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ProtocolValidationError("approval TTL must be a finite number > 0")
         now = self.clock()
         expires_at = now + ttl_s
         use_lock = self._shared_conn is not None

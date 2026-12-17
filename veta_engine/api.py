@@ -524,6 +524,12 @@ def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(ve
             detail="command_id must be a non-blank string when provided"
         )
 
+    if req.command_id is not None and req.command_id.startswith("content:"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="command_id prefix 'content:' is reserved for content approvals",
+        )
+
     try:
         if req.command_id is not None:
             content_sha256 = command_content_sha256(

@@ -4,6 +4,7 @@ Mirrors SQLiteProtocolStore and SQLiteCommandLedger method contracts. Bootstrap 
 idempotent CREATE ... IF NOT EXISTS with engine.schema_version = 1; no ALTERs.
 """
 import json
+import math
 import os
 import time
 import uuid
@@ -18,6 +19,7 @@ from veta_engine.ledger import (
     MAX_LIST_LIMIT,
     RUN_STATES,
     LedgerConflict,
+    approval_ttl_from_env,
     content_approval_key,
     utc_now,
 )
@@ -394,6 +396,7 @@ class PgCommandLedger(_PgBase):
     SCHEMA_VERSION = SCHEMA_VERSION
 
     def __init__(self, dsn: str, clock: Optional[Callable[[], float]] = None):
+        approval_ttl_from_env()  # fail closed at startup on invalid config
         self.write_count = 0
         self.clock = clock or time.time
         super().__init__(dsn)
@@ -450,15 +453,9 @@ class PgCommandLedger(_PgBase):
         if not approver or not workspace_id:
             raise ProtocolValidationError("approver and workspace_id are required")
         if ttl_s is None:
-            raw_ttl = os.getenv("VETA_APPROVAL_TTL_S", "900")
-            try:
-                ttl_s = float(raw_ttl)
-            except ValueError as exc:
-                raise ProtocolValidationError(
-                    f"VETA_APPROVAL_TTL_S must be a number, got {raw_ttl!r}"
-                ) from exc
-        if ttl_s <= 0:
-            raise ProtocolValidationError("approval TTL must be positive")
+            ttl_s = approval_ttl_from_env()
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ProtocolValidationError("approval TTL must be a finite number > 0")
         now = self.clock()
         expires_at = now + ttl_s
         with self._connect() as conn:
