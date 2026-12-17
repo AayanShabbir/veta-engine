@@ -174,3 +174,43 @@ def test_cross_workspace_approve_returns_404_and_writes_nothing(backend, api_env
     submitted = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
     assert submitted.status_code == 200, submitted.text
     assert len(api.engine_protocol.executor.executed_runs) == 1
+
+
+def test_command_id_cannot_use_reserved_content_namespace(backend, api_env):
+    api = api_env
+    client = TestClient(api.app)
+    info = _intake_and_approve_protocol(client, "proj-namespace")
+    digest = _digest(TASK, "namespace-cmd", info["protocol_id"], info["protocol_digest"])
+    key = f"content:{WS}:{digest}"
+    resp = client.post(
+        f"/engine/v1/commands/{key}/approval",
+        json={"approved_digest": "0" * 64},
+        headers=AUTH_HEADERS,
+    )
+    assert resp.status_code == 400, (
+        f"reserved content key accepted as command_id: {resp.status_code} {resp.text}"
+    )
+    assert "reserved" in resp.json()["detail"]
+    assert _approval_rows(backend, key, ["command_id"]) == []
+    before = len(api.engine_protocol.executor.executed_runs)
+    executed = client.post(
+        f"/engine/v1/protocols/{info['protocol_id']}/tasks/{TASK}/execute",
+        headers=AUTH_HEADERS,
+    )
+    assert executed.status_code == 400, executed.text
+    assert len(api.engine_protocol.executor.executed_runs) == before
+
+
+def test_content_approval_requires_well_formed_digest(backend, api_env):
+    api = api_env
+    client = TestClient(api.app)
+    info = _intake_and_approve_protocol(client, "proj-digest")
+    valid = _digest(TASK, None, info["protocol_id"], info["protocol_digest"])
+    for bad in ("", "not-a-digest", "f" * 63, "f" * 65, "A" * 64, "g" * 64):
+        resp = _approve_content(client, bad)
+        assert resp.status_code == 400, (
+            f"malformed digest {bad!r} was accepted: {resp.status_code} {resp.text}"
+        )
+        assert _approval_rows(backend, f"content:{WS}:{bad}", ["command_id"]) == []
+    accepted = _approve_content(client, valid)
+    assert accepted.status_code == 200, accepted.text

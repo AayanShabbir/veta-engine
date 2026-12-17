@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import re
 import uuid
 import time
 from typing import List, Dict, Optional, Any
@@ -382,11 +383,21 @@ def _approve_and_respond(command_id: str, req: ApprovalRequest, auth: dict) -> d
 
 @app.post("/engine/v1/commands/{command_id}/approval")
 def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    if command_id.startswith("content:"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="command_id prefix 'content:' is reserved for content approvals",
+        )
     return _approve_and_respond(command_id, req, auth)
 
 @app.post("/engine/v1/approvals/content")
 def approve_content(req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
     """Approve command-less content; keyed by workspace and content digest."""
+    if re.fullmatch(r"[0-9a-f]{64}", req.approved_digest) is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="approved_digest must be a 64-character lowercase hex sha256 digest",
+        )
     key = content_approval_key(auth["workspace_id"], req.approved_digest)
     return _approve_and_respond(key, req, auth)
 

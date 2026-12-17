@@ -462,32 +462,31 @@ class PgCommandLedger(_PgBase):
         now = self.clock()
         expires_at = now + ttl_s
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT workspace_id FROM engine.command_approvals WHERE command_id = %s",
-                (command_id,),
-            ).fetchone()
-            if existing is not None and existing["workspace_id"] != workspace_id:
-                raise LedgerConflict(
-                    "approval_not_found",
-                    f"command_id '{command_id}' approval belongs to another workspace",
-                    status_code=404,
-                )
-            conn.execute(
+            # Ownership and write are one atomic statement: a foreign owner matches
+            # no row, so nothing is updated and the caller gets 404.
+            cur = conn.execute(
                 """
                 INSERT INTO engine.command_approvals (
                     command_id, workspace_id, content_sha256, approved_by,
                     approved_at, expires_at, consumed_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, NULL)
                 ON CONFLICT (command_id) DO UPDATE SET
-                    workspace_id = excluded.workspace_id,
                     content_sha256 = excluded.content_sha256,
                     approved_by = excluded.approved_by,
                     approved_at = excluded.approved_at,
                     expires_at = excluded.expires_at,
                     consumed_at = NULL
+                WHERE engine.command_approvals.workspace_id = excluded.workspace_id
+                RETURNING command_id
                 """,
                 (command_id, workspace_id, content_sha256, approver, now, expires_at),
             )
+            if cur.fetchone() is None:
+                raise LedgerConflict(
+                    "approval_not_found",
+                    f"command_id '{command_id}' approval belongs to another workspace",
+                    status_code=404,
+                )
             self._touch(conn, utc_now())
             conn.commit()
         self.write_count += 1
