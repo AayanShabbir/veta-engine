@@ -1,8 +1,19 @@
 import pytest
 from fastapi.testclient import TestClient
 from veta_engine.api import app, store
+from veta_engine.protocol import command_content_sha256
 
 client = TestClient(app)
+
+
+def _approve_content(client, headers, task_key, protocol_id, protocol_digest):
+    digest = command_content_sha256(task_key, None, protocol_id, protocol_digest)
+    resp = client.post(
+        "/engine/v1/approvals/content",
+        json={"approved_digest": digest},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
 
 def test_health_endpoints():
     r1 = client.get("/health/ready")
@@ -53,6 +64,7 @@ def test_full_project_intake_approval_and_execution_lifecycle():
     assert len(data["tasks"]) == 7  # 7-stage software pipeline
 
     # 2. Try executing task before approval -> fails closed
+    _approve_content(client, headers, "context_repo_inventory", proto_id, proto_digest)
     r_exec = client.post(
         f"/engine/v1/protocols/{proto_id}/tasks/context_repo_inventory/execute",
         headers=headers
@@ -70,6 +82,7 @@ def test_full_project_intake_approval_and_execution_lifecycle():
     assert r_appr.json()["status"] == "approved"
 
     # 4. Try executing second task before predecessor -> fails closed
+    _approve_content(client, headers, "architecture_spec_plan", proto_id, proto_digest)
     r_exec_dep = client.post(
         f"/engine/v1/protocols/{proto_id}/tasks/architecture_spec_plan/execute",
         headers=headers
@@ -78,6 +91,7 @@ def test_full_project_intake_approval_and_execution_lifecycle():
     assert "Unmet dependencies" in r_exec_dep.json()["detail"]
 
     # 5. Execute root task -> succeeds
+    _approve_content(client, headers, "context_repo_inventory", proto_id, proto_digest)
     r_exec_ok = client.post(
         f"/engine/v1/protocols/{proto_id}/tasks/context_repo_inventory/execute",
         headers=headers

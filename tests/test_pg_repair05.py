@@ -20,8 +20,10 @@ def _crashed_run(ledger, command_id):
         run_ids.append(run_id)
         raise _SimulatedCrash("simulated crash after claim")
 
+    digest = f"sha-{command_id}"
+    ledger.approve_command(command_id, digest, "aayan", "ws-vetaos-2026")
     with pytest.raises(_SimulatedCrash):
-        ledger.run_command(command_id, "ws-vetaos-2026", crash)
+        ledger.run_command(command_id, "ws-vetaos-2026", crash, content_sha256=digest)
     return run_ids[0]
 
 

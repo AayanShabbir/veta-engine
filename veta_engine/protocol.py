@@ -30,6 +30,24 @@ class TaskStatus(str, Enum):
 class ProtocolValidationError(Exception):
     pass
 
+
+def canonical_json_sha256(content: Dict[str, Any]) -> str:
+    """sha256 of canonical JSON: sorted keys, compact separators, UTF-8."""
+    raw = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def command_content_sha256(task_key: Any, command: Any, protocol_id: Any, protocol_digest: Any) -> str:
+    """Digest of the exact bytes a command submit binds to its approval."""
+    return canonical_json_sha256(
+        {
+            "task_key": task_key,
+            "command": command,
+            "protocol_id": protocol_id,
+            "protocol_digest": protocol_digest,
+        }
+    )
+
 class PreExecutionValidationError(ProtocolValidationError):
     """Validation rejection raised before the executor is entered.
 

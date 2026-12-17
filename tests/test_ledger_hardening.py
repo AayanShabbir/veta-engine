@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from approval_support import approve_content, approve_submit
 from veta_engine.ledger import SQLiteCommandLedger
 
 AUTH_HEADERS = {
@@ -50,12 +51,14 @@ def test_validation_rejection_persists_nothing_and_resubmit_runs_once(backend, a
         "protocol_digest": info["protocol_digest"],
         "command_id": command_id,
     }
+    approve_submit(client, command_id, payload)
 
     before_executor_runs = len(api.engine_protocol.executor.executed_runs)
     rejected = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
 
     rows_after_rejection = backend.run_rows(command_id, ["run_id", "state", "receipt_ref"])
 
+    approve_content(client, "context_repo_inventory", None, info["protocol_id"], info["protocol_digest"])
     predecessor = client.post(
         "/engine/v1/tasks/submit",
         json={
@@ -186,6 +189,7 @@ def test_file_ledger_survives_app_recreation(backend, tmp_path, monkeypatch):
                 "protocol_digest": info["protocol_digest"],
                 "command_id": command_id,
             }
+            approve_submit(client, command_id, payload)
             first = client.post("/engine/v1/tasks/submit", json=payload, headers=AUTH_HEADERS)
             assert first.status_code == 200, first.text
             receipt = first.json()["receipt"]

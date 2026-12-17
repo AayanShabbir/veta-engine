@@ -4,6 +4,8 @@ Mirrors SQLiteProtocolStore and SQLiteCommandLedger method contracts. Bootstrap 
 idempotent CREATE ... IF NOT EXISTS with engine.schema_version = 1; no ALTERs.
 """
 import json
+import math
+import os
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -17,6 +19,8 @@ from veta_engine.ledger import (
     MAX_LIST_LIMIT,
     RUN_STATES,
     LedgerConflict,
+    approval_ttl_from_env,
+    content_approval_key,
     utc_now,
 )
 from veta_engine.protocol import (
@@ -133,6 +137,17 @@ _SCHEMA_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS engine.ledger_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS engine.command_approvals (
+        command_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        approved_at DOUBLE PRECISION NOT NULL,
+        expires_at DOUBLE PRECISION NOT NULL,
+        consumed_at DOUBLE PRECISION
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_protocols_project_id ON engine.protocols(project_id)",
@@ -380,8 +395,10 @@ class PgCommandLedger(_PgBase):
 
     SCHEMA_VERSION = SCHEMA_VERSION
 
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, clock: Optional[Callable[[], float]] = None):
+        approval_ttl_from_env()  # fail closed at startup on invalid config
         self.write_count = 0
+        self.clock = clock or time.time
         super().__init__(dsn)
 
     @property
@@ -420,11 +437,139 @@ class PgCommandLedger(_PgBase):
             "lease_epoch": row["lease_epoch"],
         }
 
+    def approve_command(
+        self,
+        command_id: str,
+        content_sha256: str,
+        approver: str,
+        workspace_id: str,
+        ttl_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Record a single-use approval binding command_id to exact content bytes."""
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ProtocolValidationError("command_id must be a non-blank string")
+        if not isinstance(content_sha256, str) or not content_sha256.strip():
+            raise ProtocolValidationError("content_sha256 must be a non-blank string")
+        if not approver or not workspace_id:
+            raise ProtocolValidationError("approver and workspace_id are required")
+        if ttl_s is None:
+            ttl_s = approval_ttl_from_env()
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ProtocolValidationError("approval TTL must be a finite number > 0")
+        now = self.clock()
+        expires_at = now + ttl_s
+        with self._connect() as conn:
+            # Ownership and write are one atomic statement: a foreign owner matches
+            # no row, so nothing is updated and the caller gets 404.
+            cur = conn.execute(
+                """
+                INSERT INTO engine.command_approvals (
+                    command_id, workspace_id, content_sha256, approved_by,
+                    approved_at, expires_at, consumed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, NULL)
+                ON CONFLICT (command_id) DO UPDATE SET
+                    content_sha256 = excluded.content_sha256,
+                    approved_by = excluded.approved_by,
+                    approved_at = excluded.approved_at,
+                    expires_at = excluded.expires_at,
+                    consumed_at = NULL
+                WHERE engine.command_approvals.workspace_id = excluded.workspace_id
+                RETURNING command_id
+                """,
+                (command_id, workspace_id, content_sha256, approver, now, expires_at),
+            )
+            if cur.fetchone() is None:
+                raise LedgerConflict(
+                    "approval_not_found",
+                    f"command_id '{command_id}' approval belongs to another workspace",
+                    status_code=404,
+                )
+            self._touch(conn, utc_now())
+            conn.commit()
+        self.write_count += 1
+        return {
+            "command_id": command_id,
+            "content_sha256": content_sha256,
+            "approved_by": approver,
+            "approved_at": now,
+            "expires_at": expires_at,
+        }
+
+    @staticmethod
+    def _consume_approval(
+        conn: psycopg.Connection,
+        command_id: str,
+        workspace_id: str,
+        content_sha256: str,
+        now: float,
+    ) -> None:
+        row = conn.execute(
+            "SELECT workspace_id, content_sha256, expires_at, consumed_at "
+            "FROM engine.command_approvals WHERE command_id = %s FOR UPDATE",
+            (command_id,),
+        ).fetchone()
+        if row is None or row["workspace_id"] != workspace_id or row["consumed_at"] is not None:
+            raise LedgerConflict(
+                "approval_missing",
+                f"no live approval for command_id '{command_id}'",
+                status_code=400,
+            )
+        if row["expires_at"] <= now:
+            raise LedgerConflict(
+                "approval_expired",
+                f"approval for command_id '{command_id}' expired at {row['expires_at']}",
+                status_code=400,
+            )
+        if row["content_sha256"] != content_sha256:
+            raise LedgerConflict(
+                "approval_content_mismatch",
+                f"approved content digest differs from executed content for command_id '{command_id}'",
+                status_code=400,
+            )
+        cur = conn.execute(
+            "UPDATE engine.command_approvals SET consumed_at = %s "
+            "WHERE command_id = %s AND consumed_at IS NULL",
+            (now, command_id),
+        )
+        if cur.rowcount != 1:
+            raise LedgerConflict(
+                "approval_missing",
+                f"approval for command_id '{command_id}' was already consumed",
+                status_code=400,
+            )
+
+    @staticmethod
+    def _restore_approval(conn: psycopg.Connection, command_id: str, workspace_id: str) -> None:
+        conn.execute(
+            "UPDATE engine.command_approvals SET consumed_at = NULL "
+            "WHERE command_id = %s AND workspace_id = %s AND consumed_at IS NOT NULL",
+            (command_id, workspace_id),
+        )
+
+    def claim_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Consume the single-use content approval keyed by workspace and digest."""
+        key = content_approval_key(workspace_id, content_sha256)
+        with self._connect() as conn:
+            self._consume_approval(conn, key, workspace_id, content_sha256, self.clock())
+            self._touch(conn, utc_now())
+            conn.commit()
+        self.write_count += 1
+
+    def restore_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Return a consumed content approval after a pre-executor rejection."""
+        key = content_approval_key(workspace_id, content_sha256)
+        with self._connect() as conn:
+            self._restore_approval(conn, key, workspace_id)
+            self._touch(conn, utc_now())
+            conn.commit()
+
     def run_command(
         self,
         command_id: str,
         workspace_id: str,
         execute_fn: Callable[[str], Dict[str, Any]],
+        *,
+        content_sha256: str,
         protocol_id: Optional[str] = None,
         task_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
@@ -432,12 +577,15 @@ class PgCommandLedger(_PgBase):
 
         UNIQUE(command_id) with ON CONFLICT DO NOTHING picks one winner; a loser
         blocks on the index until the winner commits, then reads the committed run.
-        The running claim is committed before execute_fn runs, so a crash after any
-        side effect leaves a durable row that rehydrate() turns into 'unknown'. The
-        outcome commits only while the claimed lease_epoch still holds.
+        The running claim and the single-use approval consumption commit together
+        before execute_fn runs, so a crash after any side effect leaves a durable
+        row that rehydrate() turns into 'unknown'. The outcome commits only while
+        the claimed lease_epoch still holds.
         """
         if not isinstance(command_id, str) or not command_id.strip():
             raise ValueError("command_id must be a non-blank string")
+        if not isinstance(content_sha256, str) or not content_sha256.strip():
+            raise ValueError("content_sha256 must be a non-blank string")
         with self._connect() as conn:
             now = utc_now()
             run_id = f"run-{uuid.uuid4().hex[:12]}"
@@ -452,8 +600,15 @@ class PgCommandLedger(_PgBase):
                 (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
             )
             if cur.rowcount == 1:
-                # Never touch ledger_meta before the claim is kept; a pre-execution
-                # rejection deletes the claim and must leave every ledger row unchanged.
+                try:
+                    self._consume_approval(
+                        conn, command_id, workspace_id, content_sha256, self.clock()
+                    )
+                except Exception:
+                    conn.rollback()
+                    raise
+                # Never touch ledger_meta before the claim is kept; a rejected claim
+                # rolls back both the claim and the approval consumption.
                 conn.commit()
             else:
                 row = conn.execute(
@@ -465,11 +620,28 @@ class PgCommandLedger(_PgBase):
                         "CommandIdConflict",
                         f"command_id '{command_id}' is already bound to another workspace",
                     )
+                if row["state"] == "cancelled":
+                    conn.commit()
+                    return self._run_row(row), None, False
                 if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
                     conn.rollback()
                     raise LedgerConflict(
                         "CommandIdConflict",
                         f"command_id '{command_id}' is already bound to a different command",
+                    )
+                if row["state"] == "unknown":
+                    conn.commit()
+                    return self._run_row(row), None, False
+                approval = conn.execute(
+                    "SELECT content_sha256 FROM engine.command_approvals WHERE command_id = %s",
+                    (command_id,),
+                ).fetchone()
+                if approval is not None and approval["content_sha256"] != content_sha256:
+                    conn.rollback()
+                    raise LedgerConflict(
+                        "approval_content_mismatch",
+                        f"approved content digest differs from executed content for command_id '{command_id}'",
+                        status_code=400,
                     )
                 if row["state"] == "running" and row["receipt_json"] is None:
                     # Winner committed its claim before executing; wait for its outcome so
@@ -501,10 +673,12 @@ class PgCommandLedger(_PgBase):
         except PreExecutionValidationError:
             # Pre-execution validation rejection must not consume the command_id.
             with self._connect() as conn:
-                conn.execute(
+                cur = conn.execute(
                     "DELETE FROM engine.engine_runs WHERE run_id = %s AND lease_epoch = 0 AND state = 'running'",
                     (run_id,),
                 )
+                if cur.rowcount == 1:
+                    self._restore_approval(conn, command_id, workspace_id)
                 conn.commit()
             raise
         except Exception as exc:
@@ -536,13 +710,79 @@ class PgCommandLedger(_PgBase):
                     "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
                 ).fetchone()
                 return self._run_row(row), receipt, True
-            # Fenced (superseded): the outcome was not persisted; report stored state.
+            # Fenced (superseded/cancelled): the outcome was not persisted; report stored state.
             conn.rollback()
             row = conn.execute(
                 "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
             ).fetchone()
             stored_receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
             return self._run_row(row), stored_receipt, True
+
+    def cancel_command(self, command_id: str, workspace_id: str) -> Dict[str, Any]:
+        """Cancel a command: record it cancelled before claim, or fence the live
+        claim (lease_epoch + 1) so a stale outcome write is rejected."""
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ValueError("command_id must be a non-blank string")
+        with self._connect() as conn:
+            now = utc_now()
+            row = conn.execute(
+                "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+            ).fetchone()
+            if row is None:
+                run_id = f"run-{uuid.uuid4().hex[:12]}"
+                cur = conn.execute(
+                    """
+                    INSERT INTO engine.engine_runs (
+                        run_id, command_id, workspace_id, state, started_at, ended_at, updated_at
+                    ) VALUES (%s, %s, %s, 'cancelled', %s, %s, %s)
+                    ON CONFLICT (command_id) DO NOTHING
+                    """,
+                    (run_id, command_id, workspace_id, now, now, now),
+                )
+                if cur.rowcount == 1:
+                    self._touch(conn, now)
+                    conn.commit()
+                    self.write_count += 1
+                    row = conn.execute(
+                        "SELECT * FROM engine.engine_runs WHERE run_id = %s", (run_id,)
+                    ).fetchone()
+                    return self._run_row(row)
+                row = conn.execute(
+                    "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+                ).fetchone()
+            if row["workspace_id"] != workspace_id:
+                conn.rollback()
+                raise LedgerConflict(
+                    "CommandIdConflict",
+                    f"command_id '{command_id}' is already bound to another workspace",
+                )
+            if row["state"] == "cancelled":
+                conn.commit()
+                return self._run_row(row)
+            if row["state"] not in ("queued", "running"):
+                conn.rollback()
+                raise LedgerConflict(
+                    "CommandNotCancellable",
+                    f"command '{command_id}' is already in terminal state '{row['state']}'",
+                )
+            cur = conn.execute(
+                "UPDATE engine.engine_runs SET state = 'cancelled', lease_epoch = lease_epoch + 1, "
+                "ended_at = %s, updated_at = %s WHERE command_id = %s AND state IN ('queued','running')",
+                (now, now, command_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise LedgerConflict(
+                    "CommandNotCancellable",
+                    f"command '{command_id}' could not be cancelled",
+                )
+            self._touch(conn, now)
+            conn.commit()
+            self.write_count += 1
+            row = conn.execute(
+                "SELECT * FROM engine.engine_runs WHERE command_id = %s", (command_id,)
+            ).fetchone()
+            return self._run_row(row)
 
     def acquire_lease(
         self,

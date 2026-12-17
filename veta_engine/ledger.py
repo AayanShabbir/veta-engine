@@ -1,13 +1,15 @@
 import json
+import math
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.request import pathname2url
 
-from veta_engine.protocol import ProtocolValidationError
+from veta_engine.protocol import PreExecutionValidationError, ProtocolValidationError
 
 
 RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled")
@@ -16,6 +18,27 @@ MAX_LIST_LIMIT = 200
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def content_approval_key(workspace_id: str, content_sha256: str) -> str:
+    """Approval-store key for a command-less content approval: workspace + digest."""
+    return f"content:{workspace_id}:{content_sha256}"
+
+
+def approval_ttl_from_env() -> float:
+    """Parse VETA_APPROVAL_TTL_S: finite seconds > 0, else refuse configuration."""
+    raw = os.getenv("VETA_APPROVAL_TTL_S", "900")
+    try:
+        ttl_s = float(raw)
+    except ValueError as exc:
+        raise ProtocolValidationError(
+            f"VETA_APPROVAL_TTL_S must be a finite number > 0, got {raw!r}"
+        ) from exc
+    if not math.isfinite(ttl_s) or ttl_s <= 0:
+        raise ProtocolValidationError(
+            f"VETA_APPROVAL_TTL_S must be a finite number > 0, got {raw!r}"
+        )
+    return ttl_s
 
 
 class LedgerConflict(Exception):
@@ -37,8 +60,10 @@ class SQLiteCommandLedger:
 
     SCHEMA_VERSION = 1
 
-    def __init__(self, db_path: str = ":memory:"):
+    def __init__(self, db_path: str = ":memory:", clock: Optional[Callable[[], float]] = None):
+        approval_ttl_from_env()  # fail closed at startup on invalid config
         self.db_path = db_path
+        self.clock = clock or time.time
         self._lock = threading.RLock()
         self._shared_conn: Optional[sqlite3.Connection] = None
         self.write_count = 0
@@ -82,7 +107,7 @@ class SQLiteCommandLedger:
                     workspace_id TEXT NOT NULL,
                     protocol_id TEXT,
                     task_key TEXT,
-                    state TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed','cancelled')),
+                    state TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed','cancelled','unknown')),
                     started_at TEXT NOT NULL,
                     ended_at TEXT,
                     receipt_ref TEXT,
@@ -109,6 +134,16 @@ class SQLiteCommandLedger:
                 CREATE TABLE IF NOT EXISTS ledger_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS command_approvals (
+                    command_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    approved_by TEXT NOT NULL,
+                    approved_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    consumed_at REAL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_engine_runs_workspace_started
@@ -164,21 +199,384 @@ class SQLiteCommandLedger:
             "lease_epoch": row["lease_epoch"],
         }
 
+    def approve_command(
+        self,
+        command_id: str,
+        content_sha256: str,
+        approver: str,
+        workspace_id: str,
+        ttl_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Record a single-use approval binding command_id to exact content bytes."""
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ProtocolValidationError("command_id must be a non-blank string")
+        if not isinstance(content_sha256, str) or not content_sha256.strip():
+            raise ProtocolValidationError("content_sha256 must be a non-blank string")
+        if not approver or not workspace_id:
+            raise ProtocolValidationError("approver and workspace_id are required")
+        if ttl_s is None:
+            ttl_s = approval_ttl_from_env()
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ProtocolValidationError("approval TTL must be a finite number > 0")
+        now = self.clock()
+        expires_at = now + ttl_s
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT workspace_id FROM command_approvals WHERE command_id = ?;",
+                (command_id,),
+            ).fetchone()
+            if existing is not None and existing["workspace_id"] != workspace_id:
+                raise LedgerConflict(
+                    "approval_not_found",
+                    f"command_id '{command_id}' approval belongs to another workspace",
+                    status_code=404,
+                )
+            conn.execute(
+                """
+                INSERT INTO command_approvals (
+                    command_id, workspace_id, content_sha256, approved_by,
+                    approved_at, expires_at, consumed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(command_id) DO UPDATE SET
+                    workspace_id = excluded.workspace_id,
+                    content_sha256 = excluded.content_sha256,
+                    approved_by = excluded.approved_by,
+                    approved_at = excluded.approved_at,
+                    expires_at = excluded.expires_at,
+                    consumed_at = NULL;
+                """,
+                (command_id, workspace_id, content_sha256, approver, now, expires_at),
+            )
+            self._touch(conn, utc_now())
+            conn.execute("COMMIT;")
+            self.write_count += 1
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
+        return {
+            "command_id": command_id,
+            "content_sha256": content_sha256,
+            "approved_by": approver,
+            "approved_at": now,
+            "expires_at": expires_at,
+        }
+
+    @staticmethod
+    def _consume_approval(
+        conn: sqlite3.Connection,
+        command_id: str,
+        workspace_id: str,
+        content_sha256: str,
+        now: float,
+    ) -> None:
+        row = conn.execute(
+            "SELECT workspace_id, content_sha256, expires_at, consumed_at FROM command_approvals WHERE command_id = ?;",
+            (command_id,),
+        ).fetchone()
+        if row is None or row["workspace_id"] != workspace_id or row["consumed_at"] is not None:
+            raise LedgerConflict(
+                "approval_missing",
+                f"no live approval for command_id '{command_id}'",
+                status_code=400,
+            )
+        if row["expires_at"] <= now:
+            raise LedgerConflict(
+                "approval_expired",
+                f"approval for command_id '{command_id}' expired at {row['expires_at']}",
+                status_code=400,
+            )
+        if row["content_sha256"] != content_sha256:
+            raise LedgerConflict(
+                "approval_content_mismatch",
+                f"approved content digest differs from executed content for command_id '{command_id}'",
+                status_code=400,
+            )
+        cur = conn.execute(
+            "UPDATE command_approvals SET consumed_at = ? WHERE command_id = ? AND consumed_at IS NULL;",
+            (now, command_id),
+        )
+        if cur.rowcount != 1:
+            raise LedgerConflict(
+                "approval_missing",
+                f"approval for command_id '{command_id}' was already consumed",
+                status_code=400,
+            )
+
+    @staticmethod
+    def _restore_approval(conn: sqlite3.Connection, command_id: str, workspace_id: str) -> None:
+        conn.execute(
+            "UPDATE command_approvals SET consumed_at = NULL WHERE command_id = ? AND workspace_id = ? AND consumed_at IS NOT NULL;",
+            (command_id, workspace_id),
+        )
+
+    def claim_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Consume the single-use content approval keyed by workspace and digest."""
+        key = content_approval_key(workspace_id, content_sha256)
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            self._consume_approval(conn, key, workspace_id, content_sha256, self.clock())
+            self._touch(conn, utc_now())
+            conn.execute("COMMIT;")
+            self.write_count += 1
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
+
+    def restore_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Return a consumed content approval after a pre-executor rejection."""
+        key = content_approval_key(workspace_id, content_sha256)
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            self._restore_approval(conn, key, workspace_id)
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
+
     def run_command(
         self,
         command_id: str,
         workspace_id: str,
         execute_fn: Callable[[str], Dict[str, Any]],
+        *,
+        content_sha256: str,
         protocol_id: Optional[str] = None,
         task_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], bool]:
         """Idempotently record and execute one command.
 
-        BEGIN IMMEDIATE serializes writers; UNIQUE(command_id) picks one winner and a
-        loser reads the committed run. shortcut: transaction spans MockExecutor
-        (in-process, no network); split into lease-fenced claim/complete when a real
-        executor with external calls lands.
+        BEGIN IMMEDIATE serializes writers; UNIQUE(command_id) picks one winner and
+        a loser reads the committed run. The 'running' claim is committed before
+        execute_fn runs and the single-use approval is consumed in the claim
+        transaction, so a crash or executor exception never releases the claim.
         """
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise ValueError("command_id must be a non-blank string")
+        if not isinstance(content_sha256, str) or not content_sha256.strip():
+            raise ValueError("content_sha256 must be a non-blank string")
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        try:
+            conn = self._get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                now = utc_now()
+                run_id = f"run-{uuid.uuid4().hex[:12]}"
+                cur = conn.execute(
+                    """
+                    INSERT INTO engine_runs (
+                        run_id, command_id, workspace_id, protocol_id, task_key,
+                        state, started_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
+                    ON CONFLICT(command_id) DO NOTHING;
+                    """,
+                    (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
+                )
+                if cur.rowcount != 1:
+                    row = conn.execute(
+                        "SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)
+                    ).fetchone()
+                    if row["workspace_id"] != workspace_id:
+                        conn.execute("ROLLBACK;")
+                        raise LedgerConflict(
+                            "CommandIdConflict",
+                            f"command_id '{command_id}' is already bound to another workspace",
+                        )
+                    if row["state"] == "cancelled":
+                        conn.execute("COMMIT;")
+                        return self._run_row(row), None, False
+                    if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
+                        conn.execute("ROLLBACK;")
+                        raise LedgerConflict(
+                            "CommandIdConflict",
+                            f"command_id '{command_id}' is already bound to a different command",
+                        )
+                    if row["state"] == "unknown":
+                        conn.execute("COMMIT;")
+                        return self._run_row(row), None, False
+                    approval = conn.execute(
+                        "SELECT content_sha256 FROM command_approvals WHERE command_id = ?;",
+                        (command_id,),
+                    ).fetchone()
+                    if approval is not None and approval["content_sha256"] != content_sha256:
+                        conn.execute("ROLLBACK;")
+                        raise LedgerConflict(
+                            "approval_content_mismatch",
+                            f"approved content digest differs from executed content for command_id '{command_id}'",
+                            status_code=400,
+                        )
+                    if row["state"] == "running" and row["receipt_json"] is None:
+                        conn.execute("ROLLBACK;")
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            time.sleep(0.01)
+                            poll_conn = self._read_connection()
+                            try:
+                                row = poll_conn.execute(
+                                    "SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)
+                                ).fetchone()
+                            finally:
+                                if self._shared_conn is None:
+                                    poll_conn.close()
+                            if row is None or row["state"] != "running" or row["receipt_json"]:
+                                break
+                        if row is None:
+                            raise LedgerConflict(
+                                "RunNotFound",
+                                f"command_id '{command_id}' was released before it recorded an outcome",
+                                status_code=409,
+                            )
+                        receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+                        return self._run_row(row), receipt, False
+                    receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+                    conn.execute("COMMIT;")
+                    return self._run_row(row), receipt, False
+                try:
+                    self._consume_approval(
+                        conn, command_id, workspace_id, content_sha256, self.clock()
+                    )
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+                conn.execute("COMMIT;")
+            except LedgerConflict:
+                raise
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                if self._shared_conn is None:
+                    conn.close()
+
+            try:
+                receipt = execute_fn(run_id)
+            except PreExecutionValidationError:
+                # Pre-executor rejection: nothing ran, release the claim and the approval.
+                conn = self._get_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    cur = conn.execute(
+                        "DELETE FROM engine_runs WHERE run_id = ? AND lease_epoch = 0 AND state = 'running';",
+                        (run_id,),
+                    )
+                    if cur.rowcount == 1:
+                        self._restore_approval(conn, command_id, workspace_id)
+                    conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    if self._shared_conn is None:
+                        conn.close()
+                raise
+            except Exception as exc:
+                ended = utc_now()
+                conn = self._get_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    conn.execute(
+                        "UPDATE engine_runs SET state='failed', ended_at=?, error_text=?, updated_at=? "
+                        "WHERE run_id=? AND lease_epoch = 0 AND state = 'running';",
+                        (ended, str(exc), ended, run_id),
+                    )
+                    self._touch(conn, ended)
+                    conn.execute("COMMIT;")
+                    self.write_count += 1
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    if self._shared_conn is None:
+                        conn.close()
+                raise
+            ended = utc_now()
+            state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
+            receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
+            conn = self._get_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    "UPDATE engine_runs SET state=?, ended_at=?, receipt_ref=?, receipt_json=?, updated_at=? "
+                    "WHERE run_id=? AND lease_epoch = 0 AND state = 'running';",
+                    (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
+                )
+                if cur.rowcount == 1:
+                    self._touch(conn, ended)
+                    conn.execute("COMMIT;")
+                    self.write_count += 1
+                    row = conn.execute(
+                        "SELECT * FROM engine_runs WHERE run_id = ?;", (run_id,)
+                    ).fetchone()
+                    return self._run_row(row), receipt, True
+                conn.execute("ROLLBACK;")
+                row = conn.execute(
+                    "SELECT * FROM engine_runs WHERE run_id = ?;", (run_id,)
+                ).fetchone()
+                stored_receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+                return self._run_row(row), stored_receipt, True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                if self._shared_conn is None:
+                    conn.close()
+        finally:
+            if use_lock:
+                self._lock.release()
+
+    def cancel_command(self, command_id: str, workspace_id: str) -> Dict[str, Any]:
+        """Cancel a command: record it cancelled before claim, or fence the live
+        claim (lease_epoch + 1) so a stale outcome write is rejected."""
         if not isinstance(command_id, str) or not command_id.strip():
             raise ValueError("command_id must be a non-blank string")
         use_lock = self._shared_conn is not None
@@ -188,63 +586,64 @@ class SQLiteCommandLedger:
         try:
             conn.execute("BEGIN IMMEDIATE;")
             now = utc_now()
-            run_id = f"run-{uuid.uuid4().hex[:12]}"
-            cur = conn.execute(
-                """
-                INSERT INTO engine_runs (
-                    run_id, command_id, workspace_id, protocol_id, task_key,
-                    state, started_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
-                ON CONFLICT(command_id) DO NOTHING;
-                """,
-                (run_id, command_id, workspace_id, protocol_id, task_key, now, now),
-            )
-            if cur.rowcount == 1:
-                try:
-                    receipt = execute_fn(run_id)
-                except ProtocolValidationError:
-                    # Pre-execution validation rejection must not consume the command_id.
-                    conn.execute("ROLLBACK;")
-                    raise
-                except Exception as exc:
-                    ended = utc_now()
-                    conn.execute(
-                        "UPDATE engine_runs SET state='failed', ended_at=?, error_text=?, updated_at=? WHERE run_id=?;",
-                        (ended, str(exc), ended, run_id),
-                    )
-                    self._touch(conn, ended)
+            row = conn.execute(
+                "SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)
+            ).fetchone()
+            if row is None:
+                run_id = f"run-{uuid.uuid4().hex[:12]}"
+                cur = conn.execute(
+                    """
+                    INSERT INTO engine_runs (
+                        run_id, command_id, workspace_id, state, started_at, ended_at, updated_at
+                    ) VALUES (?, ?, ?, 'cancelled', ?, ?, ?)
+                    ON CONFLICT(command_id) DO NOTHING;
+                    """,
+                    (run_id, command_id, workspace_id, now, now, now),
+                )
+                if cur.rowcount == 1:
+                    self._touch(conn, now)
                     conn.execute("COMMIT;")
                     self.write_count += 1
-                    raise
-                ended = utc_now()
-                state = "succeeded" if receipt.get("status") == "succeeded" else "failed"
-                receipt_ref = receipt.get("run_id") if isinstance(receipt.get("run_id"), str) else None
-                conn.execute(
-                    "UPDATE engine_runs SET state=?, ended_at=?, receipt_ref=?, receipt_json=?, updated_at=? WHERE run_id=?;",
-                    (state, ended, receipt_ref, json.dumps(receipt, sort_keys=True), ended, run_id),
-                )
-                self._touch(conn, ended)
-                conn.execute("COMMIT;")
-                self.write_count += 1
-                row = conn.execute("SELECT * FROM engine_runs WHERE run_id = ?;", (run_id,)).fetchone()
-                return self._run_row(row), receipt, True
-
-            row = conn.execute("SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)).fetchone()
+                    row = conn.execute(
+                        "SELECT * FROM engine_runs WHERE run_id = ?;", (run_id,)
+                    ).fetchone()
+                    return self._run_row(row)
+                row = conn.execute(
+                    "SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)
+                ).fetchone()
             if row["workspace_id"] != workspace_id:
                 conn.execute("ROLLBACK;")
                 raise LedgerConflict(
                     "CommandIdConflict",
                     f"command_id '{command_id}' is already bound to another workspace",
                 )
-            if row["protocol_id"] != protocol_id or row["task_key"] != task_key:
+            if row["state"] == "cancelled":
+                conn.execute("COMMIT;")
+                return self._run_row(row)
+            if row["state"] not in ("queued", "running"):
                 conn.execute("ROLLBACK;")
                 raise LedgerConflict(
-                    "CommandIdConflict",
-                    f"command_id '{command_id}' is already bound to a different command",
+                    "CommandNotCancellable",
+                    f"command '{command_id}' is already in terminal state '{row['state']}'",
                 )
-            receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
+            cur = conn.execute(
+                "UPDATE engine_runs SET state = 'cancelled', lease_epoch = lease_epoch + 1, "
+                "ended_at = ?, updated_at = ? WHERE command_id = ? AND state IN ('queued','running');",
+                (now, now, command_id),
+            )
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK;")
+                raise LedgerConflict(
+                    "CommandNotCancellable",
+                    f"command '{command_id}' could not be cancelled",
+                )
+            self._touch(conn, now)
             conn.execute("COMMIT;")
-            return self._run_row(row), receipt, False
+            self.write_count += 1
+            row = conn.execute(
+                "SELECT * FROM engine_runs WHERE command_id = ?;", (command_id,)
+            ).fetchone()
+            return self._run_row(row)
         except LedgerConflict:
             raise
         except Exception:
@@ -258,6 +657,42 @@ class SQLiteCommandLedger:
                 conn.close()
             if use_lock:
                 self._lock.release()
+
+    def rehydrate(self) -> Dict[str, int]:
+        """Startup recovery: running runs without an outcome become unknown."""
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            now = utc_now()
+            conn.execute(
+                "UPDATE engine_runs SET state = 'unknown', lease_epoch = lease_epoch + 1, "
+                "updated_at = ? WHERE state = 'running';",
+                (now,),
+            )
+            rows = conn.execute(
+                "SELECT state, COUNT(*) AS n FROM engine_runs GROUP BY state;"
+            ).fetchall()
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
+        counts = {row["state"]: row["n"] for row in rows}
+        return {
+            "pending": counts.get("queued", 0),
+            "unknown": counts.get("unknown", 0),
+            "terminal": counts.get("succeeded", 0) + counts.get("failed", 0) + counts.get("cancelled", 0),
+        }
 
     def acquire_lease(
         self,
