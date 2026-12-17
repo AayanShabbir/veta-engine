@@ -10,6 +10,17 @@ from veta_engine import api
 from veta_engine.api import ApprovalRequest, app
 from veta_engine.auth import VetaSessionService
 from veta_engine.executor import MockExecutor
+from veta_engine.protocol import command_content_sha256
+
+
+def _approve_content(client, headers, protocol_id, protocol_digest, task_key="context_repo_inventory"):
+    digest = command_content_sha256(task_key, None, protocol_id, protocol_digest)
+    resp = client.post(
+        "/engine/v1/approvals/content",
+        json={"approved_digest": digest},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
 
 def _intake(client, headers, prefix):
     project_id = f"{prefix}-{uuid.uuid4().hex[:8]}"
@@ -162,6 +173,7 @@ def test_t8_succeeded_task_cannot_execute_twice(api_env):
     )
     assert approval.status_code == 200, approval.text
 
+    _approve_content(client, headers, protocol_id, info["protocol_digest"])
     first = client.post(
         f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute",
         headers=headers,
@@ -220,6 +232,7 @@ def test_t9_concurrent_executes_run_executor_once(api_env):
     original = api.engine_protocol.executor
     api.engine_protocol.executor = executor
     try:
+        _approve_content(client, headers, protocol_id, info["protocol_digest"])
         barrier = threading.Barrier(8)
 
         def hit(_):
@@ -272,6 +285,7 @@ def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds(api_env):
     try:
         crash_client = TestClient(api_env.app, raise_server_exceptions=False)
         url = f"/engine/v1/protocols/{protocol_id}/tasks/context_repo_inventory/execute"
+        _approve_content(client, headers, protocol_id, info["protocol_digest"])
         first = crash_client.post(url, headers=headers)
         assert first.status_code == 500, first.text
 
@@ -281,6 +295,7 @@ def test_t10_executor_raise_resets_task_to_pending_and_retry_succeeds(api_env):
         assert task["task_key"] == "context_repo_inventory"
         assert task["status"] == "pending"
 
+        _approve_content(client, headers, protocol_id, info["protocol_digest"])
         second = client.post(url, headers=headers)
         assert second.status_code == 200, second.text
     finally:

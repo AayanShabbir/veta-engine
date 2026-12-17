@@ -19,6 +19,11 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def content_approval_key(workspace_id: str, content_sha256: str) -> str:
+    """Approval-store key for a command-less content approval: workspace + digest."""
+    return f"content:{workspace_id}:{content_sha256}"
+
+
 class LedgerConflict(Exception):
     """Fencing/sequence rejection. status_code is the HTTP status a route must return."""
 
@@ -209,6 +214,16 @@ class SQLiteCommandLedger:
         conn = self._get_connection()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT workspace_id FROM command_approvals WHERE command_id = ?;",
+                (command_id,),
+            ).fetchone()
+            if existing is not None and existing["workspace_id"] != workspace_id:
+                raise LedgerConflict(
+                    "approval_not_found",
+                    f"command_id '{command_id}' approval belongs to another workspace",
+                    status_code=404,
+                )
             conn.execute(
                 """
                 INSERT INTO command_approvals (
@@ -294,6 +309,54 @@ class SQLiteCommandLedger:
             "UPDATE command_approvals SET consumed_at = NULL WHERE command_id = ? AND workspace_id = ? AND consumed_at IS NOT NULL;",
             (command_id, workspace_id),
         )
+
+    def claim_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Consume the single-use content approval keyed by workspace and digest."""
+        key = content_approval_key(workspace_id, content_sha256)
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            self._consume_approval(conn, key, workspace_id, content_sha256, self.clock())
+            self._touch(conn, utc_now())
+            conn.execute("COMMIT;")
+            self.write_count += 1
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
+
+    def restore_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Return a consumed content approval after a pre-executor rejection."""
+        key = content_approval_key(workspace_id, content_sha256)
+        use_lock = self._shared_conn is not None
+        if use_lock:
+            self._lock.acquire()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            self._restore_approval(conn, key, workspace_id)
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._shared_conn is None:
+                conn.close()
+            if use_lock:
+                self._lock.release()
 
     def run_command(
         self,

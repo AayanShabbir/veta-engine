@@ -11,6 +11,7 @@ from veta_engine.protocol import (
     EngineProtocol,
     ProjectIntake,
     ProtocolValidationError,
+    PreExecutionValidationError,
     WorkflowCatalog,
     ProtocolState,
     command_content_sha256,
@@ -19,7 +20,7 @@ from veta_engine.storage import SQLiteProtocolStore
 from veta_engine.executor import MockExecutor
 from veta_engine.router_client import VetaRouterClient
 from veta_engine.auth import VetaSessionService, SessionIdentity
-from veta_engine.ledger import SQLiteCommandLedger, LedgerConflict, MAX_LIST_LIMIT
+from veta_engine.ledger import SQLiteCommandLedger, LedgerConflict, MAX_LIST_LIMIT, content_approval_key
 
 app = FastAPI(
     title="Veta Engine API",
@@ -353,8 +354,7 @@ def approve_protocol(protocol_id: str, req: ApprovalRequest, auth: dict = Depend
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
-@app.post("/engine/v1/commands/{command_id}/approval")
-def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+def _approve_and_respond(command_id: str, req: ApprovalRequest, auth: dict) -> dict:
     if auth["role"] not in ("lead_engineer", "architect"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -369,6 +369,8 @@ def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(
         )
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except LedgerConflict as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     return {
         "status": "approved",
         "command_id": approval["command_id"],
@@ -377,6 +379,16 @@ def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(
         "approved_at": approval["approved_at"],
         "expires_at": approval["expires_at"],
     }
+
+@app.post("/engine/v1/commands/{command_id}/approval")
+def approve_command(command_id: str, req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    return _approve_and_respond(command_id, req, auth)
+
+@app.post("/engine/v1/approvals/content")
+def approve_content(req: ApprovalRequest, auth: dict = Depends(verify_session_auth)):
+    """Approve command-less content; keyed by workspace and content digest."""
+    key = content_approval_key(auth["workspace_id"], req.approved_digest)
+    return _approve_and_respond(key, req, auth)
 
 @app.post("/engine/v1/commands/{command_id}/cancel")
 def cancel_command(command_id: str, auth: dict = Depends(verify_session_auth)):
@@ -389,6 +401,21 @@ def cancel_command(command_id: str, auth: dict = Depends(verify_session_auth)):
         raise HTTPException(status_code=e.status_code, detail=str(e))
     return {"status": "cancelled", "command_id": command_id, "run": run}
 
+def _execute_with_content_approval(
+    workspace_id: str, content_sha256: str, protocol_id: str, task_key: str
+) -> Dict[str, Any]:
+    """Consume a single-use approval for this exact content before executing."""
+    try:
+        command_ledger.claim_content_approval(workspace_id, content_sha256)
+    except LedgerConflict as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    try:
+        return engine_protocol.execute_task(protocol_id=protocol_id, task_key=task_key)
+    except PreExecutionValidationError:
+        # Nothing ran; return the approval so a corrected retry can use it.
+        command_ledger.restore_content_approval(workspace_id, content_sha256)
+        raise
+
 @app.post("/engine/v1/protocols/{protocol_id}/tasks/{task_key}/execute")
 def execute_task(protocol_id: str, task_key: str, auth: dict = Depends(verify_session_auth)):
     record = store.get(protocol_id)
@@ -398,7 +425,15 @@ def execute_task(protocol_id: str, task_key: str, auth: dict = Depends(verify_se
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this workspace")
 
     try:
-        receipt = engine_protocol.execute_task(protocol_id=protocol_id, task_key=task_key)
+        content_sha256 = command_content_sha256(
+            task_key=task_key,
+            command=None,
+            protocol_id=protocol_id,
+            protocol_digest=record.protocol_digest,
+        )
+        receipt = _execute_with_content_approval(
+            auth["workspace_id"], content_sha256, protocol_id, task_key
+        )
         return {"status": "executed", "receipt": receipt}
     except ProtocolValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -521,7 +556,15 @@ def submit_direct_task(req: DirectTaskSubmissionRequest, auth: dict = Depends(ve
                     detail=f"Command '{req.command_id}' already recorded with state '{run['state']}' and no receipt"
                 )
         else:
-            receipt = engine_protocol.execute_task(protocol_id=req.protocol_id, task_key=req.task_key)
+            content_sha256 = command_content_sha256(
+                task_key=req.task_key,
+                command=req.command,
+                protocol_id=req.protocol_id,
+                protocol_digest=req.protocol_digest,
+            )
+            receipt = _execute_with_content_approval(
+                auth["workspace_id"], content_sha256, req.protocol_id, req.task_key
+            )
         return {
             "status": "submitted_and_executed",
             "protocol_binding": {

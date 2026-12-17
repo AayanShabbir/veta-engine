@@ -2,8 +2,19 @@ import pytest
 import time
 from fastapi.testclient import TestClient
 from veta_engine.api import app, store, session_service
+from veta_engine.protocol import command_content_sha256
 
 client = TestClient(app)
+
+
+def _approve_content(client, headers, task_key, protocol_id, protocol_digest):
+    digest = command_content_sha256(task_key, None, protocol_id, protocol_digest)
+    resp = client.post(
+        "/engine/v1/approvals/content",
+        json={"approved_digest": digest},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
 
 def test_unauthorized_missing_token():
     """Requests without token must fail with 401."""
@@ -250,6 +261,7 @@ def test_reject_direct_task_submissions_lacking_approved_protocol_binding():
     assert "not part of protocol DAG" in r_fake_task.json()["detail"]
 
     # Case G: Valid approved protocol binding with authorized workspace and task -> 200 OK
+    _approve_content(client, headers, "context_repo_inventory", proto_id, proto_digest)
     r_success = client.post(
         "/engine/v1/tasks/submit",
         json={

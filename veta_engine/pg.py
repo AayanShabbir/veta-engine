@@ -18,6 +18,7 @@ from veta_engine.ledger import (
     MAX_LIST_LIMIT,
     RUN_STATES,
     LedgerConflict,
+    content_approval_key,
     utc_now,
 )
 from veta_engine.protocol import (
@@ -461,6 +462,16 @@ class PgCommandLedger(_PgBase):
         now = self.clock()
         expires_at = now + ttl_s
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT workspace_id FROM engine.command_approvals WHERE command_id = %s",
+                (command_id,),
+            ).fetchone()
+            if existing is not None and existing["workspace_id"] != workspace_id:
+                raise LedgerConflict(
+                    "approval_not_found",
+                    f"command_id '{command_id}' approval belongs to another workspace",
+                    status_code=404,
+                )
             conn.execute(
                 """
                 INSERT INTO engine.command_approvals (
@@ -538,6 +549,23 @@ class PgCommandLedger(_PgBase):
             "WHERE command_id = %s AND workspace_id = %s AND consumed_at IS NOT NULL",
             (command_id, workspace_id),
         )
+
+    def claim_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Consume the single-use content approval keyed by workspace and digest."""
+        key = content_approval_key(workspace_id, content_sha256)
+        with self._connect() as conn:
+            self._consume_approval(conn, key, workspace_id, content_sha256, self.clock())
+            self._touch(conn, utc_now())
+            conn.commit()
+        self.write_count += 1
+
+    def restore_content_approval(self, workspace_id: str, content_sha256: str) -> None:
+        """Return a consumed content approval after a pre-executor rejection."""
+        key = content_approval_key(workspace_id, content_sha256)
+        with self._connect() as conn:
+            self._restore_approval(conn, key, workspace_id)
+            self._touch(conn, utc_now())
+            conn.commit()
 
     def run_command(
         self,
